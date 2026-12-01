@@ -146,6 +146,14 @@ func publicDoor(inner *http.ServeMux, mw chain.Chain) http.Handler {
 // Static files are read-only, so any other request that is not a GET or a
 // HEAD gets a 405 too.
 //
+// A request for a handler gets the cross-site check (GHSA-g4gp-qf3f-4x4w) with
+// the /ui prefix removed. isCrossSiteBasicAuth lets a GET navigation from
+// another site through when the path starts with /ui/, because upstream
+// serves only web UI pages there. Here /ui/ also reaches every handler on
+// inner, so a link to /ui/unload must not unload models. The check runs in
+// both auth.ui modes: with none, a reverse proxy that uses Basic auth passes
+// the browser's Basic login through to llama-swap.
+//
 // Redirects need no door awareness here: the handlers send a Location relative
 // to the requested URL (see redirectRelative), so a request that arrived on
 // /ui/comfyui redirects to /ui/comfyui/ and stays behind this door. The same
@@ -169,6 +177,10 @@ func uiDoor(inner *http.ServeMux, static http.Handler) http.Handler {
 		r2.URL.RawPath = swaputil.EscapedPathSuffix(r.URL.EscapedPath(), uiPrefix)
 		h, pattern := inner.Handler(r2)
 		if pattern != "" {
+			if isCrossSiteBasicAuth(r2) {
+				swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
+				return
+			}
 			inner.ServeHTTP(w, r2)
 			return
 		}
