@@ -364,21 +364,32 @@ If you deploy llama-swap behind nginx, disable response buffering for streaming 
 
 Recommended nginx configuration snippets:
 
+The web UI sends its requests under `/ui/`, for example `/ui/api/events` and `/ui/v1/chat/completions`. API clients use the paths without `/ui/`. The first two blocks are for API clients. The `/ui/` block covers the web UI, its event streams and its Playground chat.
+
 ```nginx
-# SSE for UI events and logs (also covers /api/events/logs)
+# SSE for events and logs from API clients (also covers /api/events/logs)
 location /api/events {
     proxy_pass http://your-llama-swap-backend;
     proxy_buffering off;
     proxy_cache off;
 }
 
-# Streaming chat completions (stream=true)
+# Streaming chat completions (stream=true) from API clients
 location /v1/chat/completions {
     proxy_pass http://your-llama-swap-backend;
     proxy_buffering off;
     proxy_cache off;
 }
+
+# The web UI, including /ui/api/events and /ui/v1/chat/completions
+location /ui/ {
+    proxy_pass http://your-llama-swap-backend;
+    proxy_buffering off;
+    proxy_cache off;
+}
 ```
+
+nginx serves each request from one `location` block. If a login at the proxy guards the web UI (`auth.ui: none`), put the login directives in the `/ui/` block. Do not add a separate block or a regex block that matches paths under `/ui/`: that block wins over `/ui/`, and its requests skip the login.
 
 As a safeguard, llama-swap also sets `X-Accel-Buffering: no` on SSE responses. However, explicitly disabling `proxy_buffering` at your reverse proxy is still recommended for reliable streaming behavior.
 
