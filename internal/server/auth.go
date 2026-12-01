@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/subtle"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/mostlygeek/llama-swap/internal/chain"
@@ -27,9 +28,52 @@ func CreateAuthMiddleware(cfg config.Config) chain.Middleware {
 				swaputil.SendResponse(w, r, http.StatusUnauthorized, "unauthorized: invalid or missing API key")
 				return
 			}
+			if isCrossSiteBasicAuth(r) {
+				swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
+				return
+			}
+
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// isCrossSiteBasicAuth reports a request that carries Basic credentials and
+// that another site started (GHSA-g4gp-qf3f-4x4w). After a user logs in through
+// the browser's Basic-auth prompt, the browser attaches those credentials to
+// every request to this host, including image loads and form posts started by
+// any other web page. CORS keeps that page from reading responses, but the
+// request still runs (unload, pause, a generation).
+//
+// Bearer and x-api-key credentials cannot be attached by another page without
+// a CORS preflight, so they are not affected, nor are non-browser clients,
+// which send neither Sec-Fetch-Site nor Origin.
+func isCrossSiteBasicAuth(r *http.Request) bool {
+	scheme, _, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !strings.EqualFold(scheme, "basic") {
+		return false
+	}
+
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return false
+	case "cross-site", "same-site":
+		// A link from another site to the UI is fine; it only renders pages.
+		if r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Mode") == "navigate" &&
+			(r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/")) {
+			return false
+		}
+		return true
+	}
+
+	// Browsers without Fetch Metadata: compare Origin with Host on requests
+	// that change state.
+	origin := r.Header.Get("Origin")
+	if origin == "" || r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return false
+	}
+	u, err := url.Parse(origin)
+	return err != nil || !strings.EqualFold(u.Host, r.Host)
 }
 
 // CreateUIAuthMiddleware returns the check for the UI door, based on auth.ui:
@@ -102,6 +146,14 @@ func publicDoor(inner *http.ServeMux, mw chain.Chain) http.Handler {
 // Static files are read-only, so any other request that is not a GET or a
 // HEAD gets a 405 too.
 //
+// A request for a handler gets the cross-site check (GHSA-g4gp-qf3f-4x4w) with
+// the /ui prefix removed. isCrossSiteBasicAuth lets a GET navigation from
+// another site through when the path starts with /ui/, because upstream
+// serves only web UI pages there. Here /ui/ also reaches every handler on
+// inner, so a link to /ui/unload must not unload models. The check runs in
+// both auth.ui modes: with none, a reverse proxy that uses Basic auth passes
+// the browser's Basic login through to llama-swap.
+//
 // Redirects need no door awareness here: the handlers send a Location relative
 // to the requested URL (see redirectRelative), so a request that arrived on
 // /ui/comfyui redirects to /ui/comfyui/ and stays behind this door. The same
@@ -125,6 +177,10 @@ func uiDoor(inner *http.ServeMux, static http.Handler) http.Handler {
 		r2.URL.RawPath = swaputil.EscapedPathSuffix(r.URL.EscapedPath(), uiPrefix)
 		h, pattern := inner.Handler(r2)
 		if pattern != "" {
+			if isCrossSiteBasicAuth(r2) {
+				swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
+				return
+			}
 			inner.ServeHTTP(w, r2)
 			return
 		}

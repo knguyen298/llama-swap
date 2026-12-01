@@ -5,10 +5,16 @@ BUILD_DIR = build
 # Get closest tag or if that fails (no git repo or no tags) then devel
 GIT_VERSION := $(shell git describe --abbrev=6 --tags 2>/dev/null || echo devel)
 # Get the current Git hash
-GIT_HASH := $(shell git rev-parse --short HEAD)
-ifneq ($(shell git status --porcelain),)
-    # There are untracked changes
-    GIT_HASH := $(GIT_HASH)+
+ifneq ($(wildcard .git),)
+    GIT_HASH := $(shell git rev-parse --short HEAD)
+    ifneq ($(shell git status --porcelain),)
+        # There are untracked changes
+        GIT_HASH := $(GIT_HASH)+
+    endif
+else
+    # outside a git checkout (e.g. a release tarball) use the hash git archive
+    # wrote into .git-commit, unless it is still the $Format placeholder
+    GIT_HASH := $(shell grep -v Format .git-commit 2>/dev/null | cut -c1-7)
 endif
 
 # Capture the current build date in RFC3339 format
@@ -58,6 +64,19 @@ test-all:
 test-cmd:
 	go test -race -count=1 ./cmd/kubeswap ./cmd/vllm-wrapper
 
+# Windows CI only. Runs the packages that carry Windows-specific code
+# (internal/config load, internal/hw detection, internal/perf PDH and
+# D3DKMT metrics, internal/process runtime and tree cleanup) plus their
+# windows-tagged test suites. Everything else is platform independent or
+# POSIX-only and already covered by the Linux CI (make test-all), so it
+# is not duplicated here.
+test-windows:
+	go test -race -count=1 ./internal/config ./internal/hw ./internal/perf ./internal/process
+	# Server level shutdown of real subprocesses (taskkill tree kill) is
+	# Windows specific behaviour; run only that suite instead of all of
+	# internal/server.
+	go test -race -count=1 -run '^TestServer_CapacityProcessLifecycle$$' ./internal/server
+
 # Lint and render the kubeswap Helm chart (requires helm on PATH).
 # Renders every supported config shape (stock defaults, structured with
 # each matrix builder, an existing ConfigMap) and asserts that the
@@ -102,8 +121,15 @@ SRC_DIR = internal/mcptools/sourcecode/_src
 src:
 	rm -rf $(SRC_DIR)
 	mkdir -p $(SRC_DIR)
-	git ls-files -z --cached --others --exclude-standard -- '*.go' 'ui/*.ts' 'ui/*.svelte' \
-		':(exclude)*_test.go' ':(exclude)*.test.ts' | tar -cf - --null -T - | tar -xf - -C $(SRC_DIR)
+	@# outside a git checkout (e.g. a release tarball) find the same files
+	if [ -e .git ]; then \
+		git ls-files -z --cached --others --exclude-standard -- '*.go' 'ui/*.ts' 'ui/*.svelte' \
+			':(exclude)*_test.go' ':(exclude)*.test.ts'; \
+	else \
+		find . -name node_modules -prune -o -path ./$(SRC_DIR) -prune -o -type f \
+			\( \( -name '*.go' ! -name '*_test.go' \) -o \( -path './ui/*' \
+			\( \( -name '*.ts' ! -name '*.test.ts' \) -o -name '*.svelte' \) \) \) -print0; \
+	fi | tar -cf - --null -T - | tar -xf - -C $(SRC_DIR)
 
 # One target per GOOS/GOARCH pair. CGO is off so these cross compile on any
 # host, same as the release builds in .goreleaser.yaml. Intel Mac binaries are
@@ -188,6 +214,6 @@ eval-docs-agent:
 	./evals/docs-agent/run.sh $(EVAL_ARGS)
 
 # Phony targets
-.PHONY: all native clean ui src simple-responder simple-responder-windows test test-all test-chart test-dev test-ui wol-proxy kubeswap eval-docs-agent release
+.PHONY: all native clean ui src simple-responder simple-responder-windows test test-all test-chart test-cmd test-dev test-ui test-windows wol-proxy kubeswap eval-docs-agent release
 .PHONY: mac linux windows freebsd
 .PHONY: darwin-arm64 linux-arm64 linux-amd64 windows-amd64 freebsd-amd64

@@ -37,7 +37,7 @@ type Server struct {
 
 	logs *logmon.Group
 
-	perf     *perf.Monitor
+	perf     perfSource
 	inflight *inflightTracker
 	metrics  *metricsMonitor
 	store    store.Store
@@ -77,7 +77,7 @@ type Server struct {
 	pause *PauseState
 
 	local router.LocalRouter
-	peer  router.Router
+	peer  router.PeerRouter
 
 	mux     *http.ServeMux
 	handler http.Handler
@@ -259,7 +259,7 @@ type BuildInfo struct {
 //
 // pause is shared across reloads too, so a reload keeps inference paused; nil
 // starts a fresh, unpaused state.
-func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, pause *PauseState) (*Server, error) {
+func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, pause *PauseState) (*Server, error) {
 	var local router.LocalRouter
 	var err error
 
@@ -303,7 +303,6 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.
 	s := &Server{
 		cfg:           cfg,
 		logs:          logs,
-		perf:          perfMon,
 		inflight:      newInflightTracker(),
 		metrics:       newMetricsMonitor(logs.ProxyLogs, cfg.MetricsMaxInMemory, cfg.CaptureBuffer, st),
 		store:         st,
@@ -317,7 +316,14 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st store.
 		shutdownCtx:   shutdownCtx,
 		shutdownFn:    shutdownFn,
 	}
+	// a nil *perf.Controller must stay a nil interface
+	if perfCtl != nil {
+		s.perf = perfCtl
+	}
 	s.capcompat = capcompat.New(st.Cache(), logs.ProxyLogs)
+	peer.StartCatalog(st.Cache(), func(peerID string) {
+		event.Emit(swaputil.PeerCatalogChangedEvent{PeerID: peerID})
+	})
 	s.capcompatCancel = event.On(s.onUpstreamDetected)
 
 	// SysProvider is constructed here because this is where perf and hardware
@@ -520,6 +526,8 @@ func (s *Server) routes() {
 	inner.HandleFunc("GET /api/version", s.handleAPIVersion)
 	inner.HandleFunc("GET /api/hardware", s.handleAPIHardware)
 	inner.HandleFunc("GET /api/tailcat", s.handleAPITailcat)
+	inner.HandleFunc("GET /api/peers", s.handleAPIPeers)
+	inner.HandleFunc("POST /api/peers/{peer}/refresh", s.handleAPIRefreshPeer)
 	inner.HandleFunc("GET /api/captures/{id}", s.handleAPICapture)
 
 	// Stateless MCP server exposing llama-swap's own documentation as tools,

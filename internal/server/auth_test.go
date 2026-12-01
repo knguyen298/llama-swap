@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -87,6 +88,93 @@ func TestServer_AuthMiddleware(t *testing.T) {
 	})
 }
 
+// TestServer_CrossSiteBasicAuthRejected reproduces GHSA-g4gp-qf3f-4x4w: once a
+// browser holds Basic credentials from the login prompt it attaches them to
+// requests other sites start (an <img>, a form post). Those must not unload
+// models or start work, while the UI's own same-origin requests and API
+// clients keep working.
+func TestServer_CrossSiteBasicAuthRejected(t *testing.T) {
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:secret"))
+
+	newServer := func() (*Server, *stubRouter) {
+		local := newStubRouter([]string{"m1"}, "")
+		s := newTestServerWithConfig(config.Config{RequiredAPIKeys: []string{"secret"}}, local, newStubRouter(nil, ""))
+		return s, local
+	}
+
+	cases := []struct {
+		name, method, path, auth, site, origin string
+		wantCode                               int
+		wantUnload                             int32
+	}{
+		{"img to /unload", http.MethodGet, "/unload", basic, "cross-site", "", http.StatusForbidden, 0},
+		{"form post unload", http.MethodPost, "/api/models/unload", basic, "cross-site", "https://evil.example", http.StatusForbidden, 0},
+		{"same-site post unload", http.MethodPost, "/api/models/unload", basic, "same-site", "http://localhost:3000", http.StatusForbidden, 0},
+		{"old browser foreign origin", http.MethodPost, "/api/models/unload", basic, "", "https://evil.example", http.StatusForbidden, 0},
+		{"ui same-origin", http.MethodPost, "/api/models/unload", basic, "same-origin", "http://example.com", http.StatusOK, 1},
+		{"typed url", http.MethodGet, "/unload", basic, "none", "", http.StatusOK, 1},
+		{"non-browser basic", http.MethodPost, "/api/models/unload", basic, "", "", http.StatusOK, 1},
+		{"bearer cross-site", http.MethodPost, "/api/models/unload", "Bearer secret", "cross-site", "https://evil.example", http.StatusOK, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, local := newServer()
+			r := httptest.NewRequest(c.method, c.path, nil)
+			r.Header.Set("Authorization", c.auth)
+			if c.site != "" {
+				r.Header.Set("Sec-Fetch-Site", c.site)
+			}
+			if c.origin != "" {
+				r.Header.Set("Origin", c.origin)
+			}
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != c.wantCode {
+				t.Errorf("status = %d, want %d", w.Code, c.wantCode)
+			}
+			if got := local.unloadCalls.Load(); got != c.wantUnload {
+				t.Errorf("unloadCalls = %d, want %d", got, c.wantUnload)
+			}
+		})
+	}
+}
+
+func TestServer_IsCrossSiteBasicAuth(t *testing.T) {
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:secret"))
+	lowerBasic := "basic " + base64.StdEncoding.EncodeToString([]byte("user:secret"))
+	cases := []struct {
+		name, method, path, auth, site, mode, origin string
+		want                                         bool
+	}{
+		{"x-api-key only", "POST", "/api/models/unload", "", "cross-site", "no-cors", "https://evil.example", false},
+		{"lowercase basic scheme cross-site", "GET", "/unload", lowerBasic, "cross-site", "no-cors", "", true},
+		{"cross-site json as text/plain", "POST", "/v1/chat/completions", basic, "cross-site", "navigate", "https://evil.example", true},
+		{"cross-site link to ui", "GET", "/ui/", basic, "cross-site", "navigate", "", false},
+		{"cross-site fetch of ui", "GET", "/ui/", basic, "cross-site", "no-cors", "", true},
+		{"cross-site navigate to unload", "GET", "/unload", basic, "cross-site", "navigate", "", true},
+		{"old browser same origin", "POST", "/api/models/pause", basic, "", "", "http://localhost:8080", false},
+		{"old browser null origin", "POST", "/api/models/pause", basic, "", "", "null", true},
+		{"old browser cross-site get", "GET", "/running", basic, "", "", "https://evil.example", false},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(c.method, "http://localhost:8080"+c.path, nil)
+		if c.auth != "" {
+			r.Header.Set("Authorization", c.auth)
+		}
+		if c.site != "" {
+			r.Header.Set("Sec-Fetch-Site", c.site)
+		}
+		if c.mode != "" {
+			r.Header.Set("Sec-Fetch-Mode", c.mode)
+		}
+		if c.origin != "" {
+			r.Header.Set("Origin", c.origin)
+		}
+		if got := isCrossSiteBasicAuth(r); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
 func authConfig(t *testing.T, authYAML string) config.Config {
 	t.Helper()
 	cfg, err := config.LoadConfigFromReader(strings.NewReader("apiKeys: [\"secret\"]\n" + authYAML))
@@ -260,12 +348,18 @@ func TestServer_Doors_EveryRoute(t *testing.T) {
 	}
 	// GET /logs is served outside the UI door (its HTML redirect is relative to
 	// the public path), so it is not in this list.
-	for _, p := range []string{"/v1/models", "/models", "/metrics", "/unload", "/running", "/api/version", "/api/profiles", "/api/hardware"} {
+	for _, p := range []string{
+		"/v1/models", "/models", "/metrics", "/unload", "/running",
+		"/api/version", "/api/profiles", "/api/hardware", "/api/tailcat", "/api/peers",
+		"/api/performance", "/api/metrics/activity", "/api/metrics/stats",
+	} {
 		routes = append(routes, route{http.MethodGet, p})
 	}
 	// The UI's own action endpoints, including the pair upstream added in v267.
-	// POST /api/inflight/{id}/cancel is left out, an unknown id answers 404 and
-	// that is the handler speaking, not the door.
+	// POST /api/inflight/{id}/cancel, POST /api/peers/{peer}/refresh and GET
+	// /api/captures/{id} are left out: an unknown id answers 404, and that is
+	// the handler speaking, not the door. The event and log streams are left
+	// out because they do not end.
 	for _, p := range []string{"/api/models/unload", "/api/models/pause", "/api/models/resume"} {
 		routes = append(routes, route{http.MethodPost, p})
 	}
@@ -283,9 +377,11 @@ func TestServer_Doors_EveryRoute(t *testing.T) {
 		if got := status(rt.method, rt.path, ""); got != http.StatusUnauthorized {
 			t.Errorf("public %s %s without key: status = %d, want 401", rt.method, rt.path, got)
 		}
-		// Any status except 401 and 404 means the handler was reached.
-		if got := status(rt.method, uiPrefix+rt.path, ""); got == http.StatusUnauthorized || got == http.StatusNotFound {
-			t.Errorf("ui door %s %s without key: status = %d, want the handler", rt.method, rt.path, got)
+		// The UI door must give the answer the handler gives at the public door.
+		// A route missing from inner gets a web UI page (200) or a 405 instead.
+		want := status(rt.method, rt.path, "secret")
+		if got := status(rt.method, uiPrefix+rt.path, ""); got != want || got == http.StatusNotFound {
+			t.Errorf("ui door %s %s without key: status = %d, want %d from the handler", rt.method, rt.path, got, want)
 		}
 	}
 }
@@ -511,5 +607,66 @@ func TestServer_UIDoor_EncodedPrefix(t *testing.T) {
 	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/%75i/api/version", nil))
 	if w.Code != http.StatusNotFound {
 		t.Errorf("none mode, no key, GET /%%75i/api/version status = %d, want 404", w.Code)
+	}
+}
+
+// TestServer_UIDoor_CrossSiteBasicAuth checks GHSA-g4gp-qf3f-4x4w at the UI
+// door. Upstream lets a GET navigation from another site through when the
+// path starts with /ui/, because it serves only web UI pages there. Here
+// /ui/ also reaches every handler, so a link to /ui/unload must not unload
+// models, in either auth.ui mode, while web UI pages stay reachable.
+func TestServer_UIDoor_CrossSiteBasicAuth(t *testing.T) {
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:secret"))
+
+	cases := []struct {
+		name, method, path, auth, site, mode string
+		wantCode                             int
+		wantUnload                           int32
+	}{
+		{"link to unload", http.MethodGet, "/ui/unload", basic, "cross-site", "navigate", http.StatusForbidden, 0},
+		{"same-site link to unload", http.MethodGet, "/ui/unload", basic, "same-site", "navigate", http.StatusForbidden, 0},
+		{"form post unload", http.MethodPost, "/ui/api/models/unload", basic, "cross-site", "navigate", http.StatusForbidden, 0},
+		{"form post chat", http.MethodPost, "/ui/v1/chat/completions", basic, "cross-site", "navigate", http.StatusForbidden, 0},
+		{"web ui same-origin", http.MethodPost, "/ui/api/models/unload", basic, "same-origin", "cors", http.StatusOK, 1},
+		{"typed url", http.MethodGet, "/ui/unload", basic, "none", "navigate", http.StatusOK, 1},
+	}
+	for _, uiMode := range []string{"", noneYAML} {
+		for _, c := range cases {
+			t.Run(strings.TrimSpace(uiMode)+" "+c.name, func(t *testing.T) {
+				local := newStubRouter([]string{"m1"}, "ok")
+				s := newTestServer(local, newStubRouter(nil, ""))
+				cfg := authConfig(t, uiMode)
+				cfg.Models = map[string]config.ModelConfig{"m1": {}}
+				s.cfg = cfg
+				s.routes()
+
+				r := httptest.NewRequest(c.method, c.path, strings.NewReader(`{"model":"m1"}`))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Authorization", c.auth)
+				r.Header.Set("Sec-Fetch-Site", c.site)
+				r.Header.Set("Sec-Fetch-Mode", c.mode)
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, r)
+				if w.Code != c.wantCode {
+					t.Errorf("status = %d, want %d (body=%q)", w.Code, c.wantCode, w.Body.String())
+				}
+				if got := local.unloadCalls.Load(); got != c.wantUnload {
+					t.Errorf("unloadCalls = %d, want %d", got, c.wantUnload)
+				}
+			})
+		}
+	}
+
+	// A link from another site to a web UI page still works: the check
+	// exempts static files.
+	s := authServer(t, "")
+	r := httptest.NewRequest(http.MethodGet, "/ui/", nil)
+	r.Header.Set("Authorization", basic)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code == http.StatusForbidden {
+		t.Errorf("link to a web UI page: status = 403, want the page")
 	}
 }
