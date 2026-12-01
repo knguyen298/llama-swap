@@ -601,3 +601,64 @@ func TestServer_UIDoor_EncodedPrefix(t *testing.T) {
 		t.Errorf("none mode, no key, GET /%%75i/api/version status = %d, want 404", w.Code)
 	}
 }
+
+// TestServer_UIDoor_CrossSiteBasicAuth checks GHSA-g4gp-qf3f-4x4w at the UI
+// door. Upstream lets a GET navigation from another site through when the
+// path starts with /ui/, because it serves only web UI pages there. Here
+// /ui/ also reaches every handler, so a link to /ui/unload must not unload
+// models, in either auth.ui mode, while web UI pages stay reachable.
+func TestServer_UIDoor_CrossSiteBasicAuth(t *testing.T) {
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:secret"))
+
+	cases := []struct {
+		name, method, path, auth, site, mode string
+		wantCode                             int
+		wantUnload                           int32
+	}{
+		{"link to unload", http.MethodGet, "/ui/unload", basic, "cross-site", "navigate", http.StatusForbidden, 0},
+		{"same-site link to unload", http.MethodGet, "/ui/unload", basic, "same-site", "navigate", http.StatusForbidden, 0},
+		{"form post unload", http.MethodPost, "/ui/api/models/unload", basic, "cross-site", "navigate", http.StatusForbidden, 0},
+		{"form post chat", http.MethodPost, "/ui/v1/chat/completions", basic, "cross-site", "navigate", http.StatusForbidden, 0},
+		{"web ui same-origin", http.MethodPost, "/ui/api/models/unload", basic, "same-origin", "cors", http.StatusOK, 1},
+		{"typed url", http.MethodGet, "/ui/unload", basic, "none", "navigate", http.StatusOK, 1},
+	}
+	for _, uiMode := range []string{"", noneYAML} {
+		for _, c := range cases {
+			t.Run(strings.TrimSpace(uiMode)+" "+c.name, func(t *testing.T) {
+				local := newStubRouter([]string{"m1"}, "ok")
+				s := newTestServer(local, newStubRouter(nil, ""))
+				cfg := authConfig(t, uiMode)
+				cfg.Models = map[string]config.ModelConfig{"m1": {}}
+				s.cfg = cfg
+				s.routes()
+
+				r := httptest.NewRequest(c.method, c.path, strings.NewReader(`{"model":"m1"}`))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Authorization", c.auth)
+				r.Header.Set("Sec-Fetch-Site", c.site)
+				r.Header.Set("Sec-Fetch-Mode", c.mode)
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, r)
+				if w.Code != c.wantCode {
+					t.Errorf("status = %d, want %d (body=%q)", w.Code, c.wantCode, w.Body.String())
+				}
+				if got := local.unloadCalls.Load(); got != c.wantUnload {
+					t.Errorf("unloadCalls = %d, want %d", got, c.wantUnload)
+				}
+			})
+		}
+	}
+
+	// A link from another site to a web UI page still works: the check
+	// exempts static files.
+	s := authServer(t, "")
+	r := httptest.NewRequest(http.MethodGet, "/ui/", nil)
+	r.Header.Set("Authorization", basic)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code == http.StatusForbidden {
+		t.Errorf("link to a web UI page: status = 403, want the page")
+	}
+}

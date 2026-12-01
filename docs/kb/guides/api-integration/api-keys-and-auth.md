@@ -2,9 +2,9 @@
 title: API keys, access control, and keeping secrets out of your config
 summary: apiKeys guard the public API; auth.ui can hand web UI login to a reverse proxy; use env macros for secrets.
 category: guides
-updated: 2026-11-27
 tags: [security, api-keys, auth, secrets, env, rate-limit, users, permissions, access-control, web-ui, reverse-proxy, authelia]
 config_keys: [apiKeys, auth.ui, macros, peers.*.apiKey, models.*.env]
+updated: 2026-11-30
 ---
 
 # API keys and keeping secrets out of your config
@@ -57,11 +57,20 @@ llama-swap answers `403 forbidden: cross-site request with browser
 credentials` when a Basic-authenticated request is marked cross-site or
 same-site by the browser (`Sec-Fetch-Site`), or, for browsers without that
 header, carries an `Origin` whose host differs from `Host` on a non-GET
-request. A plain link from another site to `/ui/` still works.
+request. A plain link from another site to a web UI page still works.
+
+Under `/ui/` the same check covers the paths that reach llama-swap's
+handlers, such as `/ui/unload`, `/ui/api/...` and `/ui/v1/...`. A link from
+another site to `/ui/unload` gets the 403. The check also runs with
+`auth.ui: none`, for a proxy that uses Basic auth and passes the login
+through. A proxy that logs people in with a cookie, such as Authelia, sends
+no Basic login. Its cookie settings (`SameSite`) decide which cross-site
+requests carry the login.
 
 Bearer and `x-api-key` credentials are not affected, nor are non-browser
 clients. If a browser app on another origin gets that 403, have it send
 `Authorization: Bearer <key>` instead of relying on the browser's Basic login.
+
 ## Letting a reverse proxy own web UI login
 
 With only `apiKeys` set, any client key also opens the web UI, and the browser
