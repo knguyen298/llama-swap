@@ -348,12 +348,18 @@ func TestServer_Doors_EveryRoute(t *testing.T) {
 	}
 	// GET /logs is served outside the UI door (its HTML redirect is relative to
 	// the public path), so it is not in this list.
-	for _, p := range []string{"/v1/models", "/models", "/metrics", "/unload", "/running", "/api/version", "/api/profiles", "/api/hardware"} {
+	for _, p := range []string{
+		"/v1/models", "/models", "/metrics", "/unload", "/running",
+		"/api/version", "/api/profiles", "/api/hardware", "/api/tailcat", "/api/peers",
+		"/api/performance", "/api/metrics/activity", "/api/metrics/stats",
+	} {
 		routes = append(routes, route{http.MethodGet, p})
 	}
 	// The UI's own action endpoints, including the pair upstream added in v267.
-	// POST /api/inflight/{id}/cancel is left out, an unknown id answers 404 and
-	// that is the handler speaking, not the door.
+	// POST /api/inflight/{id}/cancel, POST /api/peers/{peer}/refresh and GET
+	// /api/captures/{id} are left out: an unknown id answers 404, and that is
+	// the handler speaking, not the door. The event and log streams are left
+	// out because they do not end.
 	for _, p := range []string{"/api/models/unload", "/api/models/pause", "/api/models/resume"} {
 		routes = append(routes, route{http.MethodPost, p})
 	}
@@ -371,9 +377,11 @@ func TestServer_Doors_EveryRoute(t *testing.T) {
 		if got := status(rt.method, rt.path, ""); got != http.StatusUnauthorized {
 			t.Errorf("public %s %s without key: status = %d, want 401", rt.method, rt.path, got)
 		}
-		// Any status except 401 and 404 means the handler was reached.
-		if got := status(rt.method, uiPrefix+rt.path, ""); got == http.StatusUnauthorized || got == http.StatusNotFound {
-			t.Errorf("ui door %s %s without key: status = %d, want the handler", rt.method, rt.path, got)
+		// The UI door must give the answer the handler gives at the public door.
+		// A route missing from inner gets a web UI page (200) or a 405 instead.
+		want := status(rt.method, rt.path, "secret")
+		if got := status(rt.method, uiPrefix+rt.path, ""); got != want || got == http.StatusNotFound {
+			t.Errorf("ui door %s %s without key: status = %d, want %d from the handler", rt.method, rt.path, got, want)
 		}
 	}
 }
