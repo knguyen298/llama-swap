@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { ActivityStatsData } from "../lib/types";
   import { persistentStore } from "../stores/persistent";
-  import TokenHistogram from "./TokenHistogram.svelte";
+  import SpeedHistogram from "./SpeedHistogram.svelte";
   import { ChevronDown, X } from "@lucide/svelte";
   import * as Card from "$lib/components/ui/card/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -21,6 +21,11 @@
     { label: "Processed", value: stats?.total_input_tokens ?? 0, unit: "tokens" },
     { label: "Generated", value: stats?.total_output_tokens ?? 0, unit: "tokens" },
   ]);
+
+  /** States the backend's usability rule, so exclusions are explainable. */
+  function speedRule(dist: { minTokens: number; maxRatePerSecond: number }, unit: string): string {
+    return `fewer than ${nf.format(dist.minTokens)} tokens, or above ${nf.format(dist.maxRatePerSecond)} ${unit}`;
+  }
   const histogramCollapsed = persistentStore<boolean>("activity-histogram-collapsed", false);
 </script>
 
@@ -42,10 +47,14 @@
     <div class="mb-3 flex flex-col gap-6 sm:flex-row">
       <div class="w-full min-w-0 sm:w-1/2">
         <div class="text-muted-foreground mb-1 text-sm font-medium">Prompt Processing</div>
-        {#if stats?.prompt_histogram}
-          <TokenHistogram
-            data={stats.prompt_histogram}
+        {#if stats?.prompt_speed && stats?.prompt_samples}
+          <SpeedHistogram
+            dist={stats.prompt_speed}
+            samples={stats.prompt_samples}
+            title="Prompt processing speed"
             unit="prompt tokens/sec"
+            sampleLabel="prompt rate"
+            rule={speedRule(stats.prompt_speed, "prompt tokens/sec")}
             colorClass="text-amber-500 dark:text-amber-400"
           />
         {:else}
@@ -54,8 +63,16 @@
       </div>
       <div class="w-full min-w-0 sm:w-1/2">
         <div class="text-muted-foreground mb-1 text-sm font-medium">Token Generation</div>
-        {#if stats?.gen_histogram}
-          <TokenHistogram data={stats.gen_histogram} unit="tokens/sec" />
+        {#if stats?.gen_speed && stats?.gen_samples}
+          <SpeedHistogram
+            dist={stats.gen_speed}
+            samples={stats.gen_samples}
+            title="Token generation speed"
+            unit="tokens/sec"
+            sampleLabel="generation rate"
+            rule={speedRule(stats.gen_speed, "tokens/sec")}
+            colorClass="text-blue-500 dark:text-blue-400"
+          />
         {:else}
           <div class="text-muted-foreground py-6 text-center text-sm">No generation speed data yet</div>
         {/if}
