@@ -471,6 +471,16 @@ describe("UI tokens in none mode", () => {
     expect(uiAuthMode()).toBe("none");
   });
 
+  it("keeps the mode when the session check fails with a server error", async () => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 502 }));
+    await checkSession();
+    expect(uiAuthMode()).toBe("none");
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await checkSession();
+    expect(uiAuthMode()).toBe("");
+  });
+
   it("sends no token without the mode header", async () => {
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
     await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });

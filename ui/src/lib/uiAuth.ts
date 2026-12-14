@@ -172,7 +172,10 @@ export async function checkSession(renew = false): Promise<Response> {
     void settled.then(() => renewals.delete(settled));
   }
   const response = await request;
-  authMode = response.ok && response.headers.get("X-Llama-Swap-UI-Auth") === "none" ? "none" : "";
+  // A server error says nothing about the mode, so it keeps the last one.
+  if (response.ok || isAuthRejection(response)) {
+    authMode = response.ok && response.headers.get("X-Llama-Swap-UI-Auth") === "none" ? "none" : "";
+  }
   const renewed = renew && response.ok && response.headers.get(sessionHeader) === "1";
   if (renewed) renewedSessions++;
   const refused = isAuthRejection(response) && renewedSessions === renewedBefore;
