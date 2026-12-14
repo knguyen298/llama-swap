@@ -110,3 +110,86 @@ auth:
 	assert.Contains(t, out, RedactedPlaceholder)
 	assert.Contains(t, out, "use: apiKeys")
 }
+
+func TestConfig_UIAuthEffectiveChain(t *testing.T) {
+	t.Run("unset follows auth", func(t *testing.T) {
+		cfg, err := LoadConfigFromReader(strings.NewReader(`apiKeys: [k1]`))
+		require.NoError(t, err)
+		assert.Nil(t, cfg.UIAuth)
+		assert.Equal(t, cfg.EffectiveAuth(), cfg.EffectiveUIAuth())
+	})
+
+	t.Run("unset with no auth allows everyone", func(t *testing.T) {
+		cfg, err := LoadConfigFromReader(strings.NewReader(""))
+		require.NoError(t, err)
+		assert.Equal(t, []AuthHook{{Use: AuthHookAllow}}, cfg.EffectiveUIAuth())
+	})
+
+	t.Run("set is used as declared next to apiKeys", func(t *testing.T) {
+		cfg, err := LoadConfigFromReader(strings.NewReader("apiKeys: [k1]\nuiAuth:\n  - use: allow\n"))
+		require.NoError(t, err)
+		assert.Equal(t, []AuthHook{{Use: AuthHookAllow}}, cfg.EffectiveUIAuth())
+		assert.Equal(t, AuthHookAPIKeys, cfg.EffectiveAuth()[0].Use)
+	})
+
+	t.Run("set next to auth", func(t *testing.T) {
+		cfg, err := LoadConfigFromReader(strings.NewReader(`
+auth:
+  - use: apiKeys
+    settings: {keys: [k1]}
+uiAuth:
+  - use: apiKeys
+    settings: {keys: [k2]}
+`))
+		require.NoError(t, err)
+		assert.Equal(t, []AuthHook{{Use: AuthHookAPIKeys, Settings: &AuthAPIKeysSettings{Keys: []string{"k2"}}}}, cfg.EffectiveUIAuth())
+		assert.Equal(t, []AuthHook{{Use: AuthHookAPIKeys, Settings: &AuthAPIKeysSettings{Keys: []string{"k1"}}}}, cfg.EffectiveAuth())
+	})
+
+	t.Run("null counts as unset", func(t *testing.T) {
+		cfg, err := LoadConfigFromReader(strings.NewReader("uiAuth:\napiKeys: [k1]\n"))
+		require.NoError(t, err)
+		assert.Nil(t, cfg.UIAuth)
+		assert.Equal(t, AuthHookAPIKeys, cfg.EffectiveUIAuth()[0].Use)
+	})
+}
+
+func TestConfig_UIAuthLoadErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"empty list", "uiAuth: []\n", "uiAuth: must list at least one hook"},
+		{"unknown hook", "uiAuth:\n  - use: oauth\n", `unknown auth hook "oauth", valid hooks are: allow, apiKeys, authFile`},
+		{"missing use", "uiAuth:\n  - settings: {keys: [k1]}\n", "auth hook is missing `use`"},
+		{"settings on allow", "uiAuth:\n  - use: allow\n    settings: {keys: [k1]}\n", `auth hook "allow" takes no settings`},
+		{"apiKeys without settings", "uiAuth:\n  - use: apiKeys\n", "uiAuth[0] (apiKeys): settings.keys: at least one key is required"},
+		{"apiKeys key with space", "uiAuth:\n  - use: apiKeys\n    settings: {keys: [k1, \"a b\"]}\n", "uiAuth[0] (apiKeys): settings.keys[1]: api key cannot contain spaces"},
+		{"authFile relative path", "uiAuth:\n  - use: authFile\n    settings: {path: keys.yaml}\n", `uiAuth[0] (authFile): settings.path: "keys.yaml" must be an absolute path`},
+		{"allow before other hooks", "uiAuth:\n  - use: apiKeys\n    settings: {keys: [k1]}\n  - use: allow\n  - use: apiKeys\n    settings: {keys: [k2]}\n", "uiAuth[1] (allow): must be the last hook"},
+		{"auth error still reported", "auth: []\nuiAuth:\n  - use: allow\n", "auth: must list at least one hook"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadConfigFromReader(strings.NewReader(tt.content))
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestConfig_UIAuthRedacted(t *testing.T) {
+	cfg, err := LoadConfigFromReader(strings.NewReader(`
+uiAuth:
+  - use: apiKeys
+    settings:
+      keys: [plain-secret-value]
+`))
+	require.NoError(t, err)
+	out, found, err := cfg.RedactedYAML("uiAuth")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.NotContains(t, out, "plain-secret-value")
+	assert.Contains(t, out, RedactedPlaceholder)
+	assert.Contains(t, out, "use: apiKeys")
+}

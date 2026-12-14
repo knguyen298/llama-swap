@@ -174,36 +174,54 @@ func (c Config) EffectiveAuth() []AuthHook {
 	}
 }
 
-// validateAuth checks the auth chain as a whole: its relation to apiKeys,
-// hook order, and each hook's settings.
-func validateAuth(c Config) error {
-	if c.Auth == nil {
-		return nil
+// EffectiveUIAuth returns the auth chain for the -listen-ui listener: uiAuth
+// as configured, or EffectiveAuth when uiAuth is not set.
+func (c Config) EffectiveUIAuth() []AuthHook {
+	if c.UIAuth != nil {
+		return c.UIAuth
 	}
-	if len(c.RequiredAPIKeys) > 0 {
+	return c.EffectiveAuth()
+}
+
+// validateAuth checks the auth chains as a whole: the relation of auth to
+// apiKeys, hook order, and each hook's settings.
+func validateAuth(c Config) error {
+	if c.Auth != nil && len(c.RequiredAPIKeys) > 0 {
 		return fmt.Errorf("apiKeys and auth cannot both be set; move the keys into an apiKeys hook under auth")
 	}
-	if len(c.Auth) == 0 {
-		return fmt.Errorf("auth: must list at least one hook")
+	if err := validateAuthHooks("auth", c.Auth); err != nil {
+		return err
 	}
-	for i, h := range c.Auth {
+	return validateAuthHooks("uiAuth", c.UIAuth)
+}
+
+// validateAuthHooks checks one hook list. key is its config key, used in
+// error messages. A nil list is not configured and is valid.
+func validateAuthHooks(key string, hooks []AuthHook) error {
+	if hooks == nil {
+		return nil
+	}
+	if len(hooks) == 0 {
+		return fmt.Errorf("%s: must list at least one hook", key)
+	}
+	for i, h := range hooks {
 		newSettings, known := authHookSettings[h.Use]
 		if !known {
-			return fmt.Errorf("auth[%d]: unknown hook %q (valid: %s)", i, h.Use, joinAuthHookNames())
+			return fmt.Errorf("%s[%d]: unknown hook %q (valid: %s)", key, i, h.Use, joinAuthHookNames())
 		}
 		if (newSettings == nil) != (h.Settings == nil) {
 			if h.Settings == nil {
-				return fmt.Errorf("auth[%d] (%s): settings are required", i, h.Use)
+				return fmt.Errorf("%s[%d] (%s): settings are required", key, i, h.Use)
 			}
-			return fmt.Errorf("auth[%d] (%s): takes no settings", i, h.Use)
+			return fmt.Errorf("%s[%d] (%s): takes no settings", key, i, h.Use)
 		}
 		if h.Settings != nil {
 			if err := h.Settings.Validate(); err != nil {
-				return fmt.Errorf("auth[%d] (%s): %w", i, h.Use, err)
+				return fmt.Errorf("%s[%d] (%s): %w", key, i, h.Use, err)
 			}
 		}
-		if h.Use == AuthHookAllow && i != len(c.Auth)-1 {
-			return fmt.Errorf("auth[%d] (allow): must be the last hook; the hooks after it would never run", i)
+		if h.Use == AuthHookAllow && i != len(hooks)-1 {
+			return fmt.Errorf("%s[%d] (allow): must be the last hook; the hooks after it would never run", key, i)
 		}
 	}
 	return nil

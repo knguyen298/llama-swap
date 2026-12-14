@@ -8,6 +8,68 @@
         "models"
     ],
     "definitions": {
+        "authHook": {
+            "type": "object",
+            "required": ["use"],
+            "properties": {
+                "use": {
+                    "type": "string",
+                    "enum": ["allow", "apiKeys", "authFile"],
+                    "description": "Auth hook to run: allow (allows every request; must be last), apiKeys (keys listed in the config), authFile (keys and their grants in a YAML file that is re-read when it changes)."
+                },
+                "settings": {
+                    "description": "Settings for the hook named in `use`."
+                }
+            },
+            "additionalProperties": false,
+            "allOf": [
+                {
+                    "if": {"properties": {"use": {"const": "allow"}}},
+                    "then": {"properties": {"settings": {"type": "null"}}}
+                },
+                {
+                    "if": {"properties": {"use": {"const": "apiKeys"}}},
+                    "then": {
+                        "required": ["settings"],
+                        "properties": {
+                            "settings": {
+                                "type": "object",
+                                "required": ["keys"],
+                                "properties": {
+                                    "keys": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "items": {"type": "string", "minLength": 1, "pattern": "^[^ ]+$"},
+                                        "description": "Accepted API keys. Same rules as top-level apiKeys: non-empty, no spaces."
+                                    }
+                                },
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                },
+                {
+                    "if": {"properties": {"use": {"const": "authFile"}}},
+                    "then": {
+                        "required": ["settings"],
+                        "properties": {
+                            "settings": {
+                                "type": "object",
+                                "required": ["path"],
+                                "properties": {
+                                    "path": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "description": "Absolute path to the YAML file of roles and keys. A missing or invalid file stops llama-swap from starting; changes are picked up within about 2 seconds without a config reload, and while the file is invalid every key in it is refused."
+                                    }
+                                },
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }
+            ]
+        },
         "macros": {
             "type": "object",
             "additionalProperties": {
@@ -1181,68 +1243,13 @@
             "type": ["array", "null"],
             "minItems": 1,
             "description": "Ordered chain of auth hooks. Hooks run in order and the first to allow a request ends the chain; a request no hook allows gets a 401. When auth is not set, apiKeys (if any) is used, otherwise every request is allowed. Cannot be combined with apiKeys.",
-            "items": {
-                "type": "object",
-                "required": ["use"],
-                "properties": {
-                    "use": {
-                        "type": "string",
-                        "enum": ["allow", "apiKeys", "authFile"],
-                        "description": "Auth hook to run: allow (allows every request; must be last), apiKeys (keys listed in the config), authFile (keys and their grants in a YAML file that is re-read when it changes)."
-                    },
-                    "settings": {
-                        "description": "Settings for the hook named in `use`."
-                    }
-                },
-                "additionalProperties": false,
-                "allOf": [
-                    {
-                        "if": {"properties": {"use": {"const": "allow"}}},
-                        "then": {"properties": {"settings": {"type": "null"}}}
-                    },
-                    {
-                        "if": {"properties": {"use": {"const": "apiKeys"}}},
-                        "then": {
-                            "required": ["settings"],
-                            "properties": {
-                                "settings": {
-                                    "type": "object",
-                                    "required": ["keys"],
-                                    "properties": {
-                                        "keys": {
-                                            "type": "array",
-                                            "minItems": 1,
-                                            "items": {"type": "string", "minLength": 1, "pattern": "^[^ ]+$"},
-                                            "description": "Accepted API keys. Same rules as top-level apiKeys: non-empty, no spaces."
-                                        }
-                                    },
-                                    "additionalProperties": false
-                                }
-                            }
-                        }
-                    },
-                    {
-                        "if": {"properties": {"use": {"const": "authFile"}}},
-                        "then": {
-                            "required": ["settings"],
-                            "properties": {
-                                "settings": {
-                                    "type": "object",
-                                    "required": ["path"],
-                                    "properties": {
-                                        "path": {
-                                            "type": "string",
-                                            "minLength": 1,
-                                            "description": "Absolute path to the YAML file of roles and keys. A missing or invalid file stops llama-swap from starting; changes are picked up within about 2 seconds without a config reload, and while the file is invalid every key in it is refused."
-                                        }
-                                    },
-                                    "additionalProperties": false
-                                }
-                            }
-                        }
-                    }
-                ]
-            }
+            "items": {"$ref": "#/definitions/authHook"}
+        },
+        "uiAuth": {
+            "type": ["array", "null"],
+            "minItems": 1,
+            "description": "Ordered chain of auth hooks for requests on the -listen-ui listener, in the same format as auth. When uiAuth is not set, the -listen-ui listener uses the same chain as auth (or apiKeys). [{use: allow}] turns off auth on that listener, for a reverse proxy that logs users in. Has no effect without -listen-ui. May be combined with apiKeys.",
+            "items": {"$ref": "#/definitions/authHook"}
         },
         "tailcat": {
             "type": "object",
