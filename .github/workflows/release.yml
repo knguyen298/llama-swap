@@ -34,14 +34,18 @@ jobs:
           NOTES: ${{ runner.temp }}/release-notes.md
         run: |
           # each release is one file; drop the leading "## <tag>" heading
+          # fork: a vNNN-combined entry lives in changelog/fork/, outside the
+          # v*.md files that the changelog package embeds and lists
           if [ -f "changelog/${TAG}.md" ]; then
             tail -n +2 "changelog/${TAG}.md" > "${NOTES}"
+          elif [ -f "changelog/fork/${TAG}.md" ]; then
+            tail -n +2 "changelog/fork/${TAG}.md" > "${NOTES}"
           else
             : > "${NOTES}"
           fi
 
           if ! grep -q '[^[:space:]]' "${NOTES}"; then
-            echo "::error::no changelog/${TAG}.md entry for ${TAG}, run make release to generate it"
+            echo "::error::no changelog/${TAG}.md or changelog/fork/${TAG}.md entry for ${TAG}"
             exit 1
           fi
       - name: Set up Node.js
@@ -66,29 +70,3 @@ jobs:
           args: release --clean --release-notes=${{ runner.temp }}/release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  trigger-tap-update:
-    runs-on: ubuntu-latest
-    needs: goreleaser
-    steps:
-      - name: "Resolve tag to dispatch"
-        id: tag
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: "Trigger tap repository update"
-        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 #4.0.1
-        with:
-          token: ${{ secrets.TAP_REPO_PAT }}
-          repository: mostlygeek/homebrew-llama-swap
-          event-type: new-release
-          client-payload: |
-            {
-              "release": {
-                "tag_name": "${{ steps.tag.outputs.tag }}"
-              }
-            }
