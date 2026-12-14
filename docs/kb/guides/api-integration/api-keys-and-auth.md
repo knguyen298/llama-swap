@@ -298,6 +298,11 @@ What goes wrong:
   so the main listener answers `401`. For example, the Playground calls
   `/v1/chat/completions`. If the first router matches it, the Playground
   fails with a 401. Keep the `Authorization` check in that rule.
+- **Links from other sites.** When `allow` lets a request in, llama-swap
+  has no credential to check, so it makes no cross-site check. The
+  `SameSite` setting of the proxy's login cookie decides which requests that
+  other sites start carry the login. With `Lax`, a link from another site to
+  `/unload` runs.
 - **`uiAuth` without `-listen-ui`** does nothing. llama-swap logs a warning.
 - With `-config-dir`, `uiAuth` lists from several files are joined in
   filename order, like `auth`.
