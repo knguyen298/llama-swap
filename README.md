@@ -148,6 +148,7 @@ Kubernetes manifest. Each one maps to a llama-swap flag:
 | `LLAMA_SWAP_TLS_CERT_FILE` | `-tls-cert-file` | — |
 | `LLAMA_SWAP_TLS_KEY_FILE` | `-tls-key-file` | — |
 | `LLAMA_SWAP_LISTEN_TAILCAT` | `-listen-tailcat` | — |
+| `LLAMA_SWAP_LISTEN_UI` | `-listen-ui` | — |
 | `LLAMA_SWAP_WATCH_CONFIG` | `-watch-config` | `true` |
 
 ```shell

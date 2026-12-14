@@ -78,16 +78,22 @@ var constructors = map[config.AuthHookName]func(config.AuthHookSettings, Logger)
 // config.Config.EffectiveAuth(). Its errors are the ones config validation
 // can't catch, such as a file a hook reads being unreadable. log may be nil.
 func NewHooks(hooks []config.AuthHook, log Logger) ([]Hook, error) {
+	return NewHooksFor("auth", hooks, log)
+}
+
+// NewHooksFor is NewHooks for the hook list under the config key key, such
+// as "uiAuth". Hook names and errors start with key.
+func NewHooksFor(key string, hooks []config.AuthHook, log Logger) ([]Hook, error) {
 	out := make([]Hook, 0, len(hooks))
 	for i, h := range hooks {
 		build, ok := constructors[h.Use]
 		if !ok {
-			return nil, fmt.Errorf("auth[%d]: unknown hook %q", i, h.Use)
+			return nil, fmt.Errorf("%s[%d]: unknown hook %q", key, i, h.Use)
 		}
-		name := fmt.Sprintf("auth[%d]:%s", i, h.Use)
+		name := fmt.Sprintf("%s[%d]:%s", key, i, h.Use)
 		a, err := build(h.Settings, prefixLogger{log: log, prefix: "auth." + name + ": "})
 		if err != nil {
-			return nil, fmt.Errorf("auth[%d] (%s): %w", i, h.Use, err)
+			return nil, fmt.Errorf("%s[%d] (%s): %w", key, i, h.Use, err)
 		}
 		out = append(out, namedHook{authorizer: a, name: name})
 	}

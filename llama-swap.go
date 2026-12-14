@@ -162,6 +162,7 @@ func main() {
 	flagCertFile := flag.String("tls-cert-file", "", "TLS certificate file")
 	flagKeyFile := flag.String("tls-key-file", "", "TLS key file")
 	flagListenTailcat := flag.String("listen-tailcat", "", "path to Tailcat server PrivateKey JSON file")
+	flagListenUI := flag.String("listen-ui", "", "second TCP address or unix:///absolute/path for the web UI, checked with uiAuth (default: off)")
 	flagVersion := flag.Bool("version", false, "show version and exit")
 	flagWatchConfig := flag.Bool("watch-config", false, "reload config on file change")
 	flagValidate := flag.Bool("validate", false, "validate the config file and exit (without starting the server)")
@@ -210,6 +211,9 @@ func main() {
 	if err != nil {
 		slog.Error("failed to load -listen-tailcat key", "error", err)
 		os.Exit(1)
+	}
+	for _, warning := range configureUIListener(&cfg, *flagListenUI) {
+		slog.Warn(warning)
 	}
 
 	// Loggers are wired per cfg.LogToStdout: the selected streams feed
@@ -359,6 +363,12 @@ func main() {
 		}),
 	}
 
+	uiServer := newUIServer(*flagListenUI, func() uiHandler {
+		activeMu.RLock()
+		defer activeMu.RUnlock()
+		return activeSrv
+	})
+
 	// reload guards against overlapping reloads triggered by concurrent signals
 	// or file-watcher callbacks.
 	var reloading bool
@@ -380,14 +390,13 @@ func main() {
 
 		proxyLog.Info("reloading configuration")
 
-		newCfg, err := config.LoadConfigSources(*flagConfig, *flagConfigDir)
+		newCfg, warnings, err := reloadConfig(*flagConfig, *flagConfigDir, *flagListenTailcat, *flagListenUI)
 		if err != nil {
 			proxyLog.Warnf("failed to reload config: %v", err)
 			return
 		}
-		if err := configureTailcatListener(&newCfg, *flagListenTailcat); err != nil {
-			proxyLog.Warnf("failed to reload config: %v", err)
-			return
+		for _, warning := range warnings {
+			proxyLog.Warn(warning)
 		}
 
 		newStorePaths := configStorePaths(newCfg)
@@ -512,6 +521,16 @@ func main() {
 		}
 	}()
 
+	if uiServer != nil {
+		go func() {
+			err := serveUIListener(uiServer, *flagListenUI, *flagCertFile, *flagKeyFile, proxyLog)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("-listen-ui server error", "error", err)
+				os.Exit(1)
+			}
+		}()
+	}
+
 	if !useUnix && !swaputil.IsLoopbackAddr(listenAddr) {
 		_, port, _ := net.SplitHostPort(listenAddr)
 		proxyLog.Infof("llama-swap is reachable by all hosts on the network, use -listen localhost:%s to restrict to loopback only", port)
@@ -555,9 +574,11 @@ func main() {
 				deadline := time.Now().Add(shutdownTimeout)
 				shutdownCtx, cancel := context.WithDeadline(context.Background(), deadline)
 				defer cancel()
+				uiShutdown := shutdownInBackground(shutdownCtx, uiServer, proxyLog)
 				if err := httpServer.Shutdown(shutdownCtx); err != nil {
 					proxyLog.Warnf("http server shutdown error: %v", err)
 				}
+				<-uiShutdown
 				if tailcatRuntime != nil {
 					if err := tailcatRuntime.Close(shutdownCtx); err != nil {
 						proxyLog.Warnf("Tailcat server shutdown error: %v", err)
