@@ -124,6 +124,14 @@ func mustAuthHooks(cfg config.Config) []auth.Hook {
 	return hooks
 }
 
+func mustUIAuthHooks(cfg config.Config) []auth.Hook {
+	hooks, err := auth.NewHooksFor("uiAuth", cfg.EffectiveUIAuth(), nil)
+	if err != nil {
+		panic(err)
+	}
+	return hooks
+}
+
 func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer router.PeerRouter) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	logs := logmon.NewGroup(io.Discard, true, true, true)
@@ -135,6 +143,7 @@ func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer r
 	s := &Server{
 		cfg:         cfg,
 		authHooks:   mustAuthHooks(cfg),
+		uiAuthHooks: mustUIAuthHooks(cfg),
 		logs:        logs,
 		inflight:    newInflightTracker(),
 		metrics:     newMetricsMonitor(proxylog, 0, 0, st),
