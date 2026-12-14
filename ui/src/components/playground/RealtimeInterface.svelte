@@ -4,6 +4,7 @@
   import { hasListedModels } from "../../stores/api";
   import { apiUrl } from "../../lib/apiPath";
   import { checkSession } from "../../lib/uiAuth";
+  import { openRealtimeSocket } from "../../lib/realtimeSocket";
   import { persistentStore } from "../../stores/persistent";
   import { playgroundStores } from "../../stores/playgroundActivity";
   import {
@@ -106,6 +107,8 @@
   let replayEl: HTMLAudioElement | null = null;
 
   let ws: WebSocket | null = null;
+  // set while openRealtimeSocket runs; disconnect() aborts it
+  let connecting: AbortController | null = null;
   let inputRate = 16000;
   let outputRate = 24000;
 
@@ -176,13 +179,31 @@
 
   // ---- connection -------------------------------------------------------
 
-  function connect() {
+  async function connect() {
     const model = $selectedModelStore;
-    if (!model || ws) return;
+    if (!model || ws || connecting) return;
     status = "connecting";
     statusDetail = "connecting, the model may need to load first...";
     const url = realtimeUrl(apiUrl("/v1/realtime"), model, window.location);
-    const socket = new WebSocket(url);
+    const controller = new AbortController();
+    connecting = controller;
+    let socket: WebSocket;
+    try {
+      socket = await openRealtimeSocket(url, controller.signal);
+    } catch (error) {
+      if (connecting !== controller) return;
+      connecting = null;
+      status = "error";
+      statusDetail = error instanceof Error ? error.message : String(error);
+      // WebSocket failures do not expose their HTTP status in the browser.
+      void checkSession().catch(() => {});
+      return;
+    }
+    if (connecting !== controller) {
+      socket.close(1000);
+      return;
+    }
+    connecting = null;
     ws = socket;
 
     socket.onmessage = (msg) => {
@@ -213,6 +234,8 @@
   }
 
   function disconnect() {
+    connecting?.abort();
+    connecting = null;
     ws?.close(1000);
     teardown();
   }
