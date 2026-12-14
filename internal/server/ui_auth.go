@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
@@ -18,6 +19,7 @@ import (
 const uiSessionCookie = "llama-swap-ui-session"
 const uiSessionPath = "/api/ui/session"
 const uiRequestHeader = "X-Llama-Swap-UI"
+const uiAuthModeHeader = "X-Llama-Swap-UI-Auth"
 
 // Share the encryption key across config reloads. Each request still checks
 // the key inside the cookie against the current auth hooks.
@@ -35,28 +37,23 @@ var uiSessionCipher = sync.OnceValue(func() cipher.AEAD {
 	return aead
 })
 
-func sameOriginUIRequest(r *http.Request) bool {
-	switch r.Header.Get("Sec-Fetch-Site") {
-	case "same-origin", "none":
-		return true
-	case "":
-		source := r.Header.Get("Origin")
-		if source == "" {
-			source = r.Referer()
-		}
-		u, err := url.Parse(source)
-		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
-	default:
-		return false
+// newUISessionHandler serves the UI's session check and key sign-in. With a
+// uiAuth hook (tokens not nil), the sign-in is off, and a check that the
+// hook allowed as a UI request reports the hook's mode in uiAuthModeHeader.
+func newUISessionHandler(authMW chain.Middleware, tokens *auth.UITokenTable) http.Handler {
+	var signIn http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		swaputil.SendResponse(w, r, http.StatusNotFound, "not found: the key sign-in is off while the uiAuth hook is set")
+	})
+	if tokens == nil {
+		limits := newUISignInLimits()
+		signIn = limitUISignIn(func(peer string) bool {
+			return limits.allow(peer, time.Now())
+		}, authMW(http.HandlerFunc(issueUISession)))
 	}
-}
-
-func newUISessionHandler(authMW chain.Middleware) http.Handler {
-	limits := newUISignInLimits()
-	signIn := limitUISignIn(func(peer string) bool {
-		return limits.allow(peer, time.Now())
-	}, authMW(http.HandlerFunc(issueUISession)))
-	check := authMW(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	check := authMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := auth.FromRequest(r); tokens != nil && id != nil && id.Credential() == auth.CredentialUI {
+			w.Header().Set(uiAuthModeHeader, tokens.Mode())
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -80,7 +77,7 @@ func newUISessionHandler(authMW chain.Middleware) http.Handler {
 func limitUISignIn(allow func(peer string) bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, source := swaputil.ExtractAPIKeyWithSource(r)
-		if !sameOriginUIRequest(r) || source != swaputil.KeySourceBearer {
+		if !swaputil.SameOriginUIRequest(r) || source != swaputil.KeySourceBearer {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -101,42 +98,56 @@ func issueUISession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookiePath := "/"
-	ref, _ := url.Parse(r.Referer())
-	if ref != nil {
-		if prefix, ok := strings.CutSuffix(ref.EscapedPath(), "/ui/"); ok {
-			cookiePath = prefix + "/"
-		}
-	}
+	prefix, secure := uiCookieScope(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     uiSessionCookie,
 		Value:    value,
-		Path:     cookiePath,
+		Path:     prefix + "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil || (ref != nil && ref.Scheme == "https") || strings.HasPrefix(r.Header.Get("Origin"), "https://"),
+		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
 	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// uiCookieScope returns the mount prefix of the UI page that sent r, read
+// from its Referer, and whether a cookie for it must be Secure.
+func uiCookieScope(r *http.Request) (prefix string, secure bool) {
+	ref, _ := url.Parse(r.Referer())
+	if ref != nil {
+		if p, ok := strings.CutSuffix(ref.EscapedPath(), "/ui/"); ok {
+			prefix = p
+		}
+	}
+	secure = r.TLS != nil || (ref != nil && ref.Scheme == "https") || strings.HasPrefix(r.Header.Get("Origin"), "https://")
+	return prefix, secure
+}
+
 // Return separate requests for auth hooks and downstream handlers so neither
 // the session cookie nor its decoded API key can reach an upstream or capture.
-// With accept false the cookie is removed but its key is not used.
+//
+// With accept false, for a chain with a uiAuth hook, the session cookie is
+// not read, so a cookie from an earlier sign-in cannot turn the hook off.
+// The handler's copy then loses the whole Cookie header, so the login
+// proxy's cookie never reaches a model server, a peer or an upstream app.
+// The hooks' copy keeps the other cookies, such as the realtime token.
 func uiSessionAuthRequests(r *http.Request, accept bool) (request, credentials *http.Request) {
+	if !accept {
+		if len(r.Header.Values("Cookie")) == 0 {
+			return r, r
+		}
+		request = r.Clone(r.Context())
+		request.Header.Del("Cookie")
+		return request, withoutCookie(r, uiSessionCookie)
+	}
 	session, err := r.Cookie(uiSessionCookie)
 	if err != nil {
 		return r, r
 	}
-	clean := r.Clone(r.Context())
-	clean.Header.Del("Cookie")
-	for _, cookie := range r.Cookies() {
-		if cookie.Name != uiSessionCookie {
-			clean.AddCookie(cookie)
-		}
-	}
+	clean := withoutCookie(r, uiSessionCookie)
 
-	if !accept || r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" ||
-		!sameOriginUIRequest(r) {
+	if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" ||
+		!swaputil.SameOriginUIRequest(r) {
 		return clean, clean
 	}
 	value, err := base64.RawURLEncoding.DecodeString(session.Value)
@@ -150,4 +161,16 @@ func uiSessionAuthRequests(r *http.Request, accept bool) (request, credentials *
 	check := clean.Clone(clean.Context())
 	check.Header.Set("Authorization", "Bearer "+string(key))
 	return clean, check
+}
+
+// withoutCookie returns a copy of r without the cookie name.
+func withoutCookie(r *http.Request, name string) *http.Request {
+	out := r.Clone(r.Context())
+	out.Header.Del("Cookie")
+	for _, cookie := range r.Cookies() {
+		if cookie.Name != name {
+			out.AddCookie(cookie)
+		}
+	}
+	return out
 }

@@ -1187,8 +1187,8 @@
                 "properties": {
                     "use": {
                         "type": "string",
-                        "enum": ["allow", "apiKeys", "authFile"],
-                        "description": "Auth hook to run: allow (allows every request; must be last), apiKeys (keys listed in the config), authFile (keys and their grants in a YAML file that is re-read when it changes)."
+                        "enum": ["allow", "apiKeys", "authFile", "uiAuth"],
+                        "description": "Auth hook to run: allow (allows every request; must be last), apiKeys (keys listed in the config), authFile (keys and their grants in a YAML file that is re-read when it changes), uiAuth (turns off the web UI sign-in for a reverse proxy that logs users in; at most one)."
                     },
                     "settings": {
                         "description": "Settings for the hook named in `use`."
@@ -1240,13 +1240,41 @@
                                 }
                             }
                         }
+                    },
+                    {
+                        "if": {"properties": {"use": {"const": "uiAuth"}}},
+                        "then": {
+                            "required": ["settings"],
+                            "properties": {
+                                "settings": {
+                                    "type": "object",
+                                    "required": ["mode"],
+                                    "properties": {
+                                        "mode": {
+                                            "type": "string",
+                                            "enum": ["none"],
+                                            "description": "How the hook knows the user. none: a reverse proxy in front of llama-swap does the login, and every request from the web UI's own page gets the operator grant. API requests still need a key."
+                                        },
+                                        "upstreamApps": {
+                                            "type": "boolean",
+                                            "default": false,
+                                            "description": "Also open the upstream app pages (/upstream/<model>/, /comfyui/, /audiocpp/) to web UI requests without a key. These pages get model access without a token. Cookies never reach upstream apps while uiAuth is set."
+                                        },
+                                        "models": {
+                                            "type": "array",
+                                            "minItems": 1,
+                                            "items": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                                            "default": ["**"],
+                                            "description": "Model patterns that web UI tokens and the upstream app pages may use, with the same rules as the model grant. Leave it out for every model, including peer models."
+                                        }
+                                    },
+                                    "additionalProperties": false
+                                }
+                            }
+                        }
                     }
                 ]
             }
-        },
-        "uiAuth": {
-            "$ref": "#/properties/auth",
-            "description": "Ordered chain of auth hooks for requests on the -listen-ui listener, in the same format as auth. When uiAuth is not set, the -listen-ui listener uses the same chain as auth (or apiKeys). [{use: allow}] turns off auth on that listener, for a reverse proxy that logs users in. Has no effect without -listen-ui. May be combined with apiKeys."
         },
         "tailcat": {
             "type": "object",

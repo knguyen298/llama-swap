@@ -124,16 +124,6 @@ func mustAuthHooks(cfg config.Config) []auth.Hook {
 	return hooks
 }
 
-// mustUIAuthHooks builds the UI listener's chain the way New does: nil
-// without -listen-ui, authHooks when uiAuth is not set.
-func mustUIAuthHooks(cfg config.Config, authHooks []auth.Hook) []auth.Hook {
-	hooks, err := newUIAuthHooks(cfg, authHooks, nil)
-	if err != nil {
-		panic(err)
-	}
-	return hooks
-}
-
 func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer router.PeerRouter) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	logs := logmon.NewGroup(io.Discard, true, true, true)
@@ -142,11 +132,9 @@ func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer r
 	if err != nil {
 		panic(err)
 	}
-	authHooks := mustAuthHooks(cfg)
 	s := &Server{
 		cfg:         cfg,
-		authHooks:   authHooks,
-		uiAuthHooks: mustUIAuthHooks(cfg, authHooks),
+		authHooks:   mustAuthHooks(cfg),
 		logs:        logs,
 		inflight:    newInflightTracker(),
 		metrics:     newMetricsMonitor(proxylog, 0, 0, st),

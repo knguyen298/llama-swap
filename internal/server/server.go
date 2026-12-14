@@ -42,10 +42,6 @@ type Server struct {
 	// effects behind.
 	authHooks []auth.Hook
 
-	// uiAuthHooks is the auth chain for requests on the -listen-ui listener.
-	// See newUIAuthHooks.
-	uiAuthHooks []auth.Hook
-
 	logs *logmon.Group
 
 	perf     perfSource
@@ -278,10 +274,6 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 	if err != nil {
 		return nil, fmt.Errorf("building auth hooks: %w", err)
 	}
-	uiAuthHooks, err := newUIAuthHooks(cfg, authHooks, logs.ProxyLogs)
-	if err != nil {
-		return nil, err
-	}
 
 	var local router.LocalRouter
 
@@ -321,7 +313,6 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 	s := &Server{
 		cfg:           cfg,
 		authHooks:     authHooks,
-		uiAuthHooks:   uiAuthHooks,
 		logs:          logs,
 		inflight:      newInflightTracker(),
 		metrics:       newMetricsMonitor(logs.ProxyLogs, cfg.MetricsMaxInMemory, cfg.CaptureBuffer, st),
@@ -493,7 +484,8 @@ func (s *Server) routes() {
 	modelChain := chain.New(modelMWs...)
 
 	mux := http.NewServeMux()
-	rt := newRouteTable(mux, s.createAuthMiddleware(), s.logs.ProxyLogs)
+	uiTokens := auth.UITokens(s.authHooks)
+	rt := newRouteTable(mux, runAuthChain(s.authHooks, uiTokens == nil, s.logs.ProxyLogs), s.logs.ProxyLogs)
 	dispatch := http.HandlerFunc(s.localPeerHandler)
 
 	for _, path := range modelPostJSONRoutes {
@@ -529,10 +521,14 @@ func (s *Server) routes() {
 	rt.publicFunc("/ui", func(w http.ResponseWriter, r *http.Request) {
 		redirectRelative(w, "ui/", http.StatusPermanentRedirect)
 	})
-	rt.publicFunc("GET /ui/", s.uiListenerPage(s.handleUI))
+	rt.publicFunc("GET /ui/", s.handleUI)
 	rt.handleGuarded(uiSessionPath, grant.Operator, func(guard chain.Middleware) http.Handler {
-		return s.uiListenerSignIn(newUISessionHandler(guard))
+		return newUISessionHandler(guard, uiTokens)
 	})
+	// Like /api/mcp, the token route exists only when its feature is on.
+	if uiTokens != nil {
+		rt.handleFunc("POST "+uiTokenPath, grant.Operator, s.newUITokenHandler(uiTokens, mux, rt.access))
+	}
 	rt.publicFunc("GET /favicon.ico", s.handleFavicon)
 
 	rt.handleFunc("GET /logs", grant.Operator, s.handleLogs)

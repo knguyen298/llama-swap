@@ -269,28 +269,27 @@ apiKeys:
 #     a config reload. Keys can be stored as SHA-256 hashes. See the API
 #     keys and auth guide for the file format.
 #   - allow: allows every request; must be the last hook
+#   - uiAuth: turns off the web UI sign-in, for a reverse proxy that logs
+#     users in. Requests from the UI's own page get the operator grant, and
+#     its model requests use one-use tokens. API requests still need a key.
+#     At most one, and not with tailcat.admin: true. See the API keys and
+#     auth guide for the proxy rules.
+#     - settings.mode: required, the only value is none
+#     - settings.upstreamApps: default false; true also opens the upstream
+#       app pages (/upstream/, /comfyui/, /audiocpp/) to the web UI
+#     - settings.models: default ["**"]; models the web UI may use
 # - kept commented because this example sets apiKeys above
 #
 # auth:
+#   - use: uiAuth
+#     settings:
+#       mode: none
 #   - use: authFile
 #     settings:
 #       path: /etc/llama-swap/auth.yaml
 #   - use: apiKeys
 #     settings:
 #       keys: ["${env.API_KEY_1}"]
-
-# uiAuth: the auth chain for the second listener that -listen-ui opens
-# - optional, same format and rules as auth; may be combined with apiKeys
-# - only has an effect when llama-swap runs with -listen-ui <addr>
-# - when not set, the -listen-ui listener uses auth (or apiKeys)
-# - [{use: allow}] turns off auth on that listener. Use it only when a
-#   reverse proxy that logs users in is the only way to reach it.
-# - while -listen-ui is set, the main listener ignores the web UI's sign-in
-#   cookie and serves a 404 for /ui/
-# - see the API keys and auth guide for a reverse proxy setup
-#
-# uiAuth:
-#   - use: allow
 
 # security: settings that control who may talk to llama-swap
 # - optional, omit the whole block to allow any origin (the legacy default)

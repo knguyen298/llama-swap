@@ -28,13 +28,6 @@ func TestAuth_NewHooksNamesByPosition(t *testing.T) {
 	require.Len(t, hooks, 2)
 	assert.Equal(t, "auth[0]:apiKeys", hooks[0].Name())
 	assert.Equal(t, "auth[1]:allow", hooks[1].Name())
-
-	hooks, err = NewHooksFor("uiAuth", []config.AuthHook{{Use: config.AuthHookAllow}}, nil)
-	require.NoError(t, err)
-	assert.Equal(t, "uiAuth[0]:allow", hooks[0].Name())
-
-	_, err = NewHooksFor("uiAuth", []config.AuthHook{{Use: config.AuthHookAuthFile, Settings: &config.AuthAuthFileSettings{Path: "/does/not/exist.yaml"}}}, nil)
-	assert.ErrorContains(t, err, "uiAuth[0] (authFile): ")
 }
 
 func TestAuth_Allow(t *testing.T) {

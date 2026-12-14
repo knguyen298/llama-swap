@@ -7,8 +7,7 @@ hook, or checking or adding a grant.
 ## Architecture
 
 - `internal/config/auth.go`: hook names, settings types, YAML decoding,
-  load-time validation, `Config.EffectiveAuth()` and
-  `Config.EffectiveUIAuth()`.
+  load-time validation, `Config.EffectiveAuth()`.
 - `internal/auth/`: the runtime side.
   - `auth.go`: `Decision`, `Hook`, `Logger`, the `constructors` table,
     `NewHooks`.
@@ -16,6 +15,9 @@ hook, or checking or adding a grant.
   - `context.go`: `NewContext`, `FromRequest` and `Has`, how handlers read
     the allowing hook's `Identity` and grants.
   - `hook_<name>.go`: one file per hook, e.g. `hook_apikeys.go`.
+    `hook_uiauth.go` also holds the `uiAuth` token table and
+    `UITokens(hooks)`, the server's way into it (see
+    [The uiAuth hook](#the-uiauth-hook)).
   - `authfile.go`: the `authFile` format (roles, keys or their hashes, grant
     lists) and its checks; `hook_authfile.go` is the hook that reads and
     re-reads it.
@@ -28,18 +30,19 @@ hook, or checking or adding a grant.
       in lower case, e.g. `grant_model.go` for `Model`.
       The declaring functions are unexported, so kinds exist only in this
       package.
-- `internal/server/auth.go`: `CreateAuthMiddleware` runs the chain, and
-  `isCrossSiteBasicAuth` is the GHSA-g4gp-qf3f-4x4w check.
-- `internal/server/listen_ui.go`: the `-listen-ui` listener.
-  `Server.createAuthMiddleware` picks the chain for the listener (see
-  [Listeners](#listeners-and-uiauth)).
+- `internal/server/auth.go`: `CreateAuthMiddleware` runs the chain
+  (`runAuthChain`), and `isCrossSiteBasicAuth` is the GHSA-g4gp-qf3f-4x4w
+  check.
+- `internal/server/ui_auth.go`: the UI session cookie and sign-in.
+  `internal/server/ui_token.go`: `POST /api/ui/token`.
 - `internal/server/server.go`: `New` builds the hooks into
-  `Server.authHooks` and `Server.uiAuthHooks`, and `routes()` registers every route through a
+  `Server.authHooks`, and `routes()` registers every route through a
   `routeTable` (`internal/server/route_table.go`), which puts each one behind
   the auth chain and one access grant, or marks it public.
 - `internal/swaputil/http.go`: `ExtractAPIKeyWithSource` reads the key
   (Basic password, then Bearer, then `x-api-key`) and says where it came
-  from.
+  from. `internal/swaputil/origin.go`: `SameOriginUIRequest`, the test the
+  session cookie and the `uiAuth` hook use.
 
 `config` imports nothing from `auth`; `auth` imports `config`. Keep it that
 way: settings types live in `config` so `config.Load` can validate them.
@@ -75,17 +78,13 @@ auth:
   fields are errors.
 - `validateAuth` (called from `LoadConfigFromReader`) checks: not both
   `apiKeys` and `auth`; `auth: []` is an error; settings present exactly when
-  the hook has a settings type; each `Settings.Validate()`; `allow` is last.
+  the hook has a settings type; each `Settings.Validate()`; `allow` is last;
+  at most one `uiAuth`, and not with `tailcat.admin: true`.
   Errors look like `auth[1] (apiKeys): settings.keys[0]: ...`.
 - Macros and `${env.*}` are expanded before decoding, so settings values can
   use them with no extra code.
 - With `-config-dir`, `auth` lists from several files are concatenated in
   filename order.
-- `uiAuth` is a second hook list in the same format, for the `-listen-ui`
-  listener. `validateAuth` checks it with the same rules
-  (`validateAuthHooks`), and errors read `uiAuth[1] (apiKeys): ...`. It may
-  be set next to `apiKeys`. Read it with `cfg.EffectiveUIAuth()`, which is
-  `EffectiveAuth()` when `uiAuth` is not set.
 
 ## Runtime
 
@@ -150,10 +149,7 @@ Rules every hook relies on:
 Building:
 
 - `server.New` calls `auth.NewHooks(cfg.EffectiveAuth())` before anything
-  else, then `newUIAuthHooks`. That builds nothing without `-listen-ui`, so
-  an unused `uiAuth` can't stop startup. With it, it calls
-  `auth.NewHooksFor("uiAuth", cfg.UIAuth)`, or reuses `authHooks` when
-  `uiAuth` is not set, so an `authFile` is not read twice. A constructor error (e.g. an unreadable file) fails startup, or on a
+  else. A constructor error (e.g. an unreadable file) fails startup, or on a
   hot reload keeps the old server running and logs the error.
 - Files a hook reads are read in its constructor. A hook that re-reads its
   file at runtime (`authFile`) does it on the request path, at most every
@@ -174,44 +170,47 @@ Building:
   Auth middleware checks the key in the cookie through the current hook chain
   and strips the cookie before the request goes downstream. Explicit API
   credentials take precedence. The encryption key is process-local and
-  survives a config reload.
+  survives a config reload. With a `uiAuth` hook, see below.
 
-## Listeners and uiAuth
+## The uiAuth hook
 
-llama-swap has up to three listeners. All of them serve `Server.handler`, the
-same mux:
+The design and its reasons are in `ui-auth-hook.md`. This is the map of the
+code.
 
-| Listener | Entry point | Context mark | Hooks | UI session cookie |
-|---|---|---|---|---|
-| `-listen` | `ServeHTTP` | none | `authHooks` | read, unless `-listen-ui` is set |
-| `-listen-ui` | `ServeUIHTTP` | `uiRequestContextKey` | `uiAuthHooks` | read, then all cookies removed |
-| `-listen-tailcat` | `ServeTailcatHTTP` | `tailcatRequestContextKey` | `authHooks` | read |
-
-- `requestListener` reads the mark. The Tailcat mark wins, so a Tailcat
-  request is never a UI request. Clients can't set a context mark; don't
-  confuse it with the `X-Llama-Swap-UI` header, which clients control.
-- `Server.createAuthMiddleware` is the only place that picks a hook list.
-  The `routeTable` uses it for every route, so grants, `requireGrant` and
-  public routes work the same on every listener.
-- While `-listen-ui` is set, the main listener still strips the session
-  cookie but does not read it, serves a 404 for `/ui/` (`uiListenerPage`)
-  and refuses `POST /api/ui/session` (`uiListenerSignIn`).
-- On the UI listener, with `uiAuth: [{use: allow}]`, the proxy's login
-  cookie is what lets a browser in, and browsers send it with requests
-  other sites start. So:
-  - `refuseCrossOriginWebSocket` refuses a WebSocket upgrade whose `Origin`
-    host differs from `Host`, before the chain runs.
-  - `uiListenerAllowed` runs after the chain allows. A request with
-    `CredentialNone` that `isCrossSiteRequest` reports gets a 403. Then it
-    removes the whole `Cookie` header, so the proxy's login cookie never
-    reaches a model server, a peer or an `/upstream/` app.
-- `-listen-ui` is runtime state on the config (`SetUIListenerEnabled`), set
-  by `configureUIListener` (`listen_ui.go` in package main) at startup and
-  through `reloadConfig` on every reload. `ServeUIHTTP` answers 404 when it
-  is not set.
-- `TestServer_ListenersUseTheirAuthChain` sends every pattern in
-  `s.routeAccess` to both listeners. `TestServer_RoutesOnlyRegisteredInRouteTable`
-  fails when a route is registered on a mux outside `route_table.go`.
+- `hook_uiauth.go` judges one credential per request: two keys pass; a
+  Bearer value that is an open token is taken out of the table and allows
+  if it is not expired and matches the request's method and
+  `URL.EscapedPath()`; the `llama-swap-ui-token` cookie works the same way
+  on a keyless request that also passes `swaputil.SameOriginUIRequest`; any
+  other key is denied; a keyless same-origin request allows with
+  `CredentialUI` and `operator`. Every other key is left to the next hooks.
+- Tokens are 32 random bytes, kept as SHA-256 digests, at most 256 open,
+  120 seconds each. Finding and deleting a token happen under one lock.
+  Expired tokens are removed on each mint and lookup. A reload builds a new
+  hook, so open tokens stop working.
+- A token carries `inference` or `upstream`, the hook's `models` patterns,
+  `CredentialUIToken`, and a counter name (`ui-token-<n>`) as the subject.
+- Outside the hook, because a hook only returns a decision:
+  - `routes()` calls `auth.UITokens(s.authHooks)`. When it is not nil, it
+    runs the chain with `acceptSession` false, registers
+    `POST /api/ui/token`, and the session route refuses the key sign-in
+    with 404.
+  - `uiSessionAuthRequests` with `accept` false does not read the session
+    cookie and removes the whole `Cookie` header from the handler's copy.
+    The hooks' copy keeps the other cookies.
+  - `runAuthChain` removes `Authorization` from the handler's copy of a
+    `CredentialUIToken` request.
+  - `GET /api/ui/session` adds `X-Llama-Swap-UI-Auth: <mode>` for a
+    `CredentialUI` request, and the UI turns on its token logic.
+  - The token route accepts only `CredentialUI`. It looks up the route with
+    `mux.Handler` and its grant in the route table. It accepts `inference`
+    routes and `GET /upstream/<model>/`, and refuses a path that is not
+    clean. It sets the cookie only for `GET /v1/realtime`.
+  - `inflightTracker.Add` copies the subject into `Metadata` as
+    `auth_subject`, only for `CredentialUIToken`.
+  - `validateAuthHooks` allows at most one `uiAuth`, and refuses it with
+    `tailcat.admin: true`. `LoadConfigFromReader` refuses the old top-level
+    `uiAuth` key.
 
 ## Grants
 
@@ -340,7 +339,7 @@ Example: a hook named `myHook` with a `path` setting.
 4. **`docs/config-schema.json`** (the canonical schema; edit it in place):
    add the name to the `use` enum and its description, and add an
    `if`/`then` branch for its settings under `auth.items.allOf`
-   (`additionalProperties: false`). `uiAuth` is a `$ref` to `auth`.
+   (`additionalProperties: false`).
 5. **Redaction**: if a setting holds a secret, make sure its field name is
    caught by `secretKeyHints` (substring) or `secretKeyNames` (exact) in
    `internal/config/redact.go`, and test it with `RedactedYAML("auth")`.
@@ -363,9 +362,12 @@ Example: a hook named `myHook` with a `path` setting.
 ## Testing gotchas
 
 - Tests that build a `Server` by hand or change `s.cfg` and re-run
-  `s.routes()` must also set `s.authHooks = mustAuthHooks(s.cfg)` and, if
-  they use the UI listener, `s.uiAuthHooks = mustUIAuthHooks(s.cfg, s.authHooks)`
+  `s.routes()` must also set `s.authHooks = mustAuthHooks(s.cfg)`
   (`internal/server/server_test.go`). Otherwise the old chain keeps running.
+- `POST /api/ui/token` exists only with a `uiAuth` hook, so
+  `TestServer_RouteAccess` builds its server with one. `uiAuthServer` in
+  `internal/server/ui_token_test.go` builds a server with `uiAuth` and
+  `apiKeys`.
 - `stubHook` in `internal/server/auth_test.go` returns a fixed decision or
   error, for testing the runner without real hooks.
 - To test a handler's grant check, build an `Identity`, set its grants and

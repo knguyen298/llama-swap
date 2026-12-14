@@ -1,0 +1,755 @@
+# Design: the uiAuth hook
+
+Status: built on the fork's `feat/ui-auth` branch. It replaced the
+`-listen-ui` flag and the top-level `uiAuth` key. `auth-system.md` maps the
+code.
+
+## Summary
+
+The `uiAuth` hook lets an admin turn off the sign-in of the web UI. A
+reverse proxy in front of llama-swap then does the login, for example
+Authelia, oauth2-proxy or Cloudflare Access. API requests still need an API
+key. The Playground and the Help page get a one-use token for each model
+request, so they keep working without a sign-in.
+
+Without the hook, llama-swap works exactly as upstream llama-swap does now.
+
+## Background
+
+This section describes upstream llama-swap. The design builds on it.
+
+### Hooks
+
+The `auth` configuration key is an ordered list of hooks. A hook is one
+check that runs on every request. Upstream has three hooks:
+
+| Hook | What it does |
+|---|---|
+| `apiKeys` | Accepts the keys in its list. Each key gets `root`. |
+| `authFile` | Accepts the keys in a separate file, each with its own grants. |
+| `allow` | Accepts every request and gives it `root`. It must be last. |
+
+llama-swap runs the hooks from top to bottom. Each hook returns one of three
+decisions:
+
+- Allow ends the chain and attaches the hook's grants to the request.
+- Deny means that the request carries a credential that this hook does not
+  accept. The next hook runs.
+- Pass means that the hook has no opinion, for example because the request
+  carries no credential. The next hook runs.
+
+If no hook allows the request, the request gets a 401. With no `auth` and no
+`apiKeys`, llama-swap runs `[allow]`.
+
+A hook only returns a decision. It cannot write a response, redirect, or
+set a cookie (`auth-system.md`). A hook must not start goroutines.
+
+### Grants
+
+A grant is a permission that an allowed request carries. Each route needs
+one access grant, so the grants sort the routes into groups:
+
+| Grant | Routes |
+|---|---|
+| `inference` | The model endpoints, such as `/v1/chat/completions`, `/v1/audio/*`, `/v1/images/*`, `/v1/realtime`, `/sdapi/v1/*`, and the model list `/v1/models` |
+| `upstream` | `/upstream/<model>/...`, `/comfyui/...` and `/audiocpp/...` |
+| `operator` | The UI sign-in, `/api/*`, `/logs`, `/logs/stream`, `/metrics`, `/running` and `/unload` |
+| `model: <pattern>` | Which models a request can use, together with `inference` or `upstream` |
+| `root` | Every route and every model |
+
+Some routes need no grant: `/health`, `/wol-health`, the redirects, the
+static UI files under `/ui/` and `/favicon.ico`. The route table records the
+grant of each route in `s.routeAccess`.
+
+### UI sign-in
+
+The UI loads its static files with no key. It then calls
+`GET /api/ui/session`. If that call fails, the UI shows a sign-in form.
+
+1. The user types an API key that has `operator`.
+2. The server encrypts the key into the `llama-swap-ui-session` cookie. The
+   cookie is `HttpOnly` and `SameSite=Strict`.
+3. On each later request, `uiSessionAuthRequests` decrypts the cookie. It
+   makes two copies of the request. The hooks see a copy with the key in
+   `Authorization`. The handler sees a copy without the session cookie.
+4. The server accepts the cookie only from the UI's own page. It uses
+   `sameOriginUIRequest`: `Sec-Fetch-Site` is `same-origin` or `none`, or,
+   without that header, the `Origin` or `Referer` host equals `Host`. A
+   request with none of these headers fails the test.
+
+`Sec-Fetch-Site` is a header that browsers add. It says whether the page
+that started the request belongs to the same site. Scripts can fake it, but
+another web page in a browser cannot.
+
+### Playground and Help page
+
+The Playground runs in the browser. It sends its requests to llama-swap's
+own model routes, such as `POST /v1/chat/completions`, the same routes that
+API clients use. No UI route sits in between. llama-swap then calls the
+model server or the peer and streams the reply back.
+
+The Help page is an agent loop in the browser. It reads its tools from
+`POST /api/mcp`, which needs `operator`. It sends the chat to
+`/v1/chat/completions` and calls `/api/mcp` again for each tool call.
+
+Because of this, the Playground and the Help page need `inference` and a
+`model` grant, as well as `operator`. In upstream, the session cookie gives
+all three, because the key behind it has them.
+
+### Other listeners
+
+`-listen-tailcat` opens a second listener that uses the same hook chain.
+Its clients do not pass through the login proxy.
+
+## Problem
+
+Many admins run the UI behind a login proxy. They want the proxy's login to
+be the only login for the UI. They also want API clients to keep using keys.
+
+Upstream cannot do both at once:
+
+- The only hook that skips the sign-in is `allow`. `allow` also opens the
+  model routes to every request without a key.
+- The UI cannot skip the sign-in for its own pages only. The Playground
+  calls the same model routes as API clients.
+
+## Threat model
+
+### Trusted
+
+Anyone who passes the login proxy is trusted as an operator. They can use
+every UI page, unload models and read the logs. This matches upstream, where
+a user who signs in with an `operator` key gets the same pages.
+
+### What tokens protect
+
+Tokens keep the model routes closed to keyless requests. A proxy route can
+skip the login for the model routes by path, for example for every request
+under `/v1/`. A client on that route can fake `Sec-Fetch-Site: same-origin`.
+Without tokens, that client gets `inference`. With tokens, it must first
+call `POST /api/ui/token`. That route is under `/api/`, outside the bypass,
+so the proxy asks for a login.
+
+With `mode: none`, llama-swap issues no session cookie. Its only cookie is
+the realtime token cookie, which works once and lasts 120 seconds. A stolen
+token opens one request at most.
+
+### What tokens do not protect
+
+- A client that reaches llama-swap without the login proxy. It can fake the
+  browser headers, get `operator` and make tokens.
+- Malware in the user's browser. It also holds the proxy's login cookie.
+- The proxy's own login cookie. The proxy controls its lifetime and logout.
+
+## End state
+
+### Without the hook
+
+Nothing changes.
+
+| Part | Behavior |
+|---|---|
+| UI pages | The sign-in form asks for a key with `operator`. |
+| Playground, Help page | They use the encrypted session cookie. |
+| API clients | They send keys, and the hook chain checks them. |
+| Script routes (`/logs`, `/metrics`, `/running`, `GET /unload`) | They need a key with `operator`. |
+| Upstream app pages | They need a key with `upstream` and a `model` grant. |
+| `POST /api/ui/token` | The route does not exist. |
+
+### With `mode: none`
+
+| Part | Behavior |
+|---|---|
+| UI pages | No sign-in form. Every request from the UI's own page gets `operator`. |
+| Playground, Help page | Each model request uses a one-use token. They work as they do with a sign-in. |
+| API clients | No change. A request without a key gets a 401 or a 403. |
+| Script routes | Non-browser clients need a key with `operator`. A logged-in browser can open them. Upstream's session cookie allows the same. |
+| Upstream app pages | Off by default. `upstreamApps: true` opens them. |
+| Load button on the Models page | It works. It uses a token. |
+| Key sign-in | Off. The server ignores the session cookie and refuses the sign-in. |
+| Login | The admin's reverse proxy does it. llama-swap does not. |
+
+## Configuration
+
+```yaml
+auth:
+  - use: uiAuth
+    settings:
+      mode: none            # required; the only value today
+      upstreamApps: false   # optional; true also opens the upstream app pages
+      models: ["**"]        # optional; models that UI tokens may use
+  - use: authFile
+    settings:
+      path: /app/config/auth.yaml
+```
+
+- `mode` says how the hook knows the user. `none` means that a proxy in front
+  of llama-swap did the login. Configuration load refuses any other value.
+- `upstreamApps` adds the `upstream` grant to keyless UI requests. This opens
+  `/upstream/<model>/`, `/comfyui/` and `/audiocpp/` as pages. With it on,
+  a keyless same-origin request can also reach a model through
+  `/upstream/<model>/v1/...` without a token. Scripts in those app pages run
+  on llama-swap's origin, so they also get `operator`.
+- `models` lists the model patterns for tokens and the upstream app pages.
+  It uses the same pattern rules as the `model` grant. The default `**`
+  includes peer models. `Validate()` refuses an empty entry, and an empty
+  list (`models: []`), which could read as "no models" or "every model".
+  The hook constructor parses each pattern with `internal/auth/grant`,
+  because `config` imports nothing from `auth`.
+- The list can hold at most one `uiAuth` hook, in any position before
+  `allow`. With `-config-dir`, the files join in name order, and the rule
+  applies to the joined list.
+- The old top-level `uiAuth` key fails configuration load. The error says
+  that `uiAuth` is now a hook in the `auth` list.
+
+## How the hook decides
+
+A key is a value that `ExtractAPIKeyWithSource` finds in `Authorization`
+(Bearer or Basic) or in `X-API-Key`. A malformed header holds no key. The
+token cookie `llama-swap-ui-token` holding an open token is a credential.
+The hook ignores any other value in that cookie, so a spent cookie or a
+cookie that another site planted changes nothing.
+
+The hook checks each request in this order:
+
+1. If the request has keys in both `Authorization` and `X-API-Key`, the hook
+   returns Pass. The key hooks then judge the keys.
+2. If `Authorization: Bearer <value>` holds an open token, the hook takes the
+   token out of its table. If the token is not expired and its binding
+   matches the request, the hook allows the request. Otherwise it returns
+   Deny. The token is gone in both cases. The hook ignores the token cookie
+   on this request.
+3. If the token cookie holds an open token and the request has no key, the
+   hook takes the token out of its table. It then needs three things: the
+   token is not expired, its binding matches, and `SameOriginUIRequest`
+   accepts the request. With all three, the hook allows the request.
+   Otherwise it returns Deny. Only the realtime
+   WebSocket uses the cookie.
+4. If the request has any other key, the hook returns Deny. The next hook
+   checks the key, so a wrong key still gets a 401.
+5. If the request has no key, the hook allows it only if
+   `SameOriginUIRequest` accepts it. Otherwise it returns Pass, and the
+   request ends with a 401.
+
+The grants of an allowed request:
+
+| Case | Credential | Grants |
+|---|---|---|
+| Keyless, same-origin | `CredentialUI` | `operator`. With `upstreamApps: true`, also `upstream` and `models` |
+| Token for an inference route | `CredentialUIToken` | `inference` and `models` |
+| Token for `GET /upstream/<model>/` | `CredentialUIToken` | `upstream` and `models` |
+
+Grants then sort the routes, so the hook holds no list of routes. A keyless
+request to `/v1/chat/completions` gets a 403, because `operator` does not
+cover inference.
+
+The hook does not use the `X-Llama-Swap-UI` header that the UI sends. Any
+client can set it, and links to the upstream app pages cannot send it.
+
+### Same-origin test
+
+`sameOriginUIRequest` moved from `internal/server` to `internal/swaputil` as
+`SameOriginUIRequest`, because the hook in `internal/auth` cannot import
+`internal/server`. The session cookie code uses it from there.
+`isCrossSiteBasicAuth` keeps its own test for the Basic check, because it
+has other rules. It accepts a request with no browser headers. The hook
+needs the stricter test, which refuses such a request.
+
+If the browser sends no `Sec-Fetch-Site`, for example on a plain-HTTP
+origin, the test reads `Host`. The proxy must pass the original `Host`
+header. Traefik and most proxies do this by default.
+
+A peer hop removes `Origin`, `Referer` and `Sec-Fetch-*`
+(`StripBrowserRequestHeaders`). A request that one llama-swap forwards to a
+peer llama-swap therefore cannot pass the test on the peer.
+
+## Tokens
+
+A token lets one Playground or Help request pass the inference check.
+
+### Making a token
+
+1. The UI sends `POST /api/ui/token` with the method and path of the request
+   that it will send next. Example body:
+   `{"method": "POST", "path": "/v1/chat/completions"}`.
+2. The route needs `operator`. It also refuses any request whose credential
+   is not `CredentialUI`. An API key with only `operator` therefore cannot
+   make tokens to get inference.
+3. The route parses the path with `url.ParseRequestURI`. It finds the
+   route with `mux.Handler` and the route's grant in the route table, both
+   on the parsed URL. It accepts a path with the `inference` grant. It also
+   accepts `GET /upstream/<model>/` (the Load button). For that path,
+   `swaputil.FindModelInPath` finds the model in the decoded path, and the
+   rest of the path must be `/`.
+   - A malformed body gets a 400. So does a path that is not a rooted path,
+     or that has a query string, a scheme or a host.
+   - A path that the route does not accept gets a 403. This includes a path
+     that is not clean, such as `/v1/../v1/models`: for it, `mux.Handler`
+     returns the pattern of the path that it redirects to.
+4. The server makes 32 random bytes and returns them base64url-encoded:
+   `{"token": "...", "expiresIn": 120}`.
+5. For `GET /v1/realtime`, the route also sets the token as the cookie
+   `llama-swap-ui-token`. The cookie is `HttpOnly` and `SameSite=Strict`, and
+   has `Max-Age=120`. Its path is the mount prefix plus `/v1/realtime`, and
+   it is `Secure` over HTTPS. The route uses the same code as
+   `issueUISession` for the path and `Secure`.
+6. The server adds the route only for a configuration with a `uiAuth` hook.
+   Upstream adds `/api/mcp` only for a configuration with the help agent on.
+   This route follows the same practice. `TestServer_RouteAccess` lists it.
+
+### Binding
+
+A token is bound to one method and one path:
+
+- The UI sends the path in the form that the browser sends it. It takes the
+  path that it passes to `apiFetch`, before `apiUrl` adds a mount prefix,
+  and runs it through `new URL(path, location.origin).pathname`. This
+  encodes spaces and other characters as the browser does, and it drops the
+  query string. A proxy that strips a mount prefix removes it before
+  llama-swap, so the paths match.
+- The route stores `EscapedPath()` of the parsed path.
+- The hook compares the token's method with `r.Method` and its path with
+  `r.URL.EscapedPath()`. Both must match exactly.
+- Exact binding keeps a Load token from opening any other upstream path. It
+  also keeps an inference token to the one route that the UI asked for.
+- `loadModel` in `ui/src/stores/api.ts` encodes the model ID with
+  `encodeURIComponent`, as `modelUtils.ts` already does.
+- A token is not bound to one model. The `model` grant matches the model ID
+  after aliases, profiles and selectors resolve it, and that happens after
+  auth. So a token carries the `models` patterns.
+
+### Token rules
+
+- A token works once. The hook finds and deletes it under one lock, so two
+  requests sent at the same time with one token cannot both pass.
+- A token expires 120 seconds after it is made. The auth check runs before
+  the model handler, so a slow model load does not count.
+- A token has no prefix and no other mark. It looks like any random key.
+- The table stores the SHA-256 of each token, never the token. The lookup
+  hashes the presented value once, as `hook_authfile.go` does for keys.
+- The table holds at most 256 open tokens. Each new token and each lookup
+  first removes expired tokens, under the same lock. If the table is still
+  full, the route answers 429, and the UI shows the error as it shows any
+  failed request.
+- Tokens live in the hook. A configuration reload builds new hooks, so open
+  tokens stop working. The UI retry covers this.
+- Two realtime tabs share one cookie name. A second token replaces the first
+  cookie. The realtime page then retries once, as "Realtime" describes.
+- The server does not clear a spent token cookie. It expires after 120
+  seconds, and the hook ignores it because it no longer holds an open token.
+
+### Log name
+
+Each token gets a counter name, such as `ui-token-41`. The token route logs
+each new token at info level with its name, method, path and client
+address, for example
+`ui token ui-token-41 made for POST /v1/chat/completions from 192.0.2.7`.
+The address is the one the access log shows. The hook sets the name as the identity's subject. Upstream writes the subject only to the auth debug
+log. So `inflightTracker.Add` copies the subject into the entry's
+`Metadata` as `auth_subject`, but only for `CredentialUIToken`. Each
+in-flight request then shows which token opened it. Other hooks keep their
+current behavior.
+
+- The name never comes from the token, so logs leak no part of a token.
+- The server sets the name after it finds the token. A client cannot set it.
+
+The in-flight ID comes from the counter `nextID` in `inflightTracker.Add`.
+`CreateInflightMiddleware` calls it after auth. The token comes from an earlier request. So at the time the
+server makes the token, no request ID exists yet. The token is used up at
+the start of the request it opens, so it opens exactly one request.
+
+## Session cookie and forwarding
+
+With a `uiAuth` hook in the configuration, the auth middleware changes in
+three ways:
+
+1. It calls `runAuthChain` with `acceptSession` false. The server then
+   removes the `llama-swap-ui-session` cookie without reading it. A cookie
+   from an earlier sign-in therefore cannot turn the mode off.
+2. `POST /api/ui/session` answers 404, because the key sign-in is off.
+3. `uiSessionAuthRequests` removes the whole `Cookie` header from the copy
+   that the handler sees. The hooks still see the token cookie on their
+   copy. Without the hook, a request without a session cookie keeps one
+   request for both copies. With the hook, the function makes two copies
+   for every request that has a `Cookie` header. No second removal step is
+   added. The proxy's login cookie then never reaches a model server, a peer
+   or an upstream app.
+
+After a hook allows a request with `CredentialUIToken`, the middleware also
+removes `Authorization` from the handler's copy. Captures already redact
+`Authorization` and `Cookie`.
+
+Upstream apps that depend on their own cookies do not work with the hook in
+the configuration. The guide says so next to `upstreamApps`.
+
+## Tailcat
+
+Configuration load refuses a `uiAuth` hook together with
+`tailcat.admin: true`. A Tailcat client does not pass through the login
+proxy, so it must not get `operator` from fake browser headers.
+
+Without `tailcat.admin`, the Tailcat listener passes only the model routes,
+`/health` and the model lists. A keyless request with fake browser headers
+gets `operator` only, so the model routes answer 403. It cannot reach the
+token route. All listeners keep one hook chain.
+
+## UI changes
+
+### Mode detection
+
+The UI calls `GET /api/ui/session` at startup. If the hook allowed that call
+with `CredentialUI`, the response adds `X-Llama-Swap-UI-Auth: none`. The UI
+stores the mode. Without the header, the UI works as it does now.
+
+### apiFetch
+
+The token logic goes into the existing `apiFetch` in `ui/src/lib/uiAuth.ts`.
+No call site changes.
+
+1. Without the mode header, `apiFetch` works as it does now.
+2. In `none` mode, `apiFetch` adds a leading `/` to the path and drops the
+   query string. If the result starts with `/v1/`, `/sdapi/` or
+   `/upstream/`, it gets a token first. It uses `init.method`, or `GET`.
+3. It then adds `Authorization: Bearer <token>` and sends the request.
+4. If the token route fails, `apiFetch` returns that response to the
+   caller, which shows it as any failed request.
+5. If the server answers 401, it gets a new token and sends the request once
+   more. This retry runs before the existing `recheckSession` call on 401
+   and 403. If the retry also fails, `recheckSession` runs. A browser can hold a request in its queue. For example, the request
+   can wait behind six open HTTP/1.1 streams on the parallel test page. The
+   token can then expire before the request leaves.
+6. The retry runs only for a body that can be sent twice: no body, a string,
+   `FormData`, `Blob` or `URLSearchParams`. The UI sends JSON strings and
+   `FormData` today.
+
+The token logic sits in one exported function, `mintUIToken(method, path)`.
+`apiFetch` and the realtime page both call it. It returns the token, or the
+token route's response when that fails.
+
+The prefix list covers every model route that the UI calls: chat, messages,
+responses, rerank, speech, voices, transcription, image generation,
+`txt2img`, loras, the model list, and the Load button.
+
+### Realtime
+
+Browsers cannot set headers on a WebSocket. Before `new WebSocket(url)`,
+the realtime page calls `mintUIToken("GET", "/v1/realtime")`. The browser
+then sends the token cookie with the WebSocket request. Upstream also uses a
+cookie here: the browser attaches the session cookie to the WebSocket
+request.
+
+Script in a page cannot read the status of a failed WebSocket handshake. So
+if the socket closes before its `open` event, the page mints a new token and
+connects once more. If that also fails, the page shows the error, as it
+did before. This logic is `openRealtimeSocket` in
+`ui/src/lib/realtimeSocket.ts`, so a unit test can reach it.
+
+Browsers always send `Origin` on a WebSocket handshake. `SameOriginUIRequest`
+reads `Sec-Fetch-Site` first, and `Origin` without it. The test therefore
+works with both kinds of browser.
+
+### Help page
+
+The Help page calls `/api/mcp`, which needs only `operator`. Its chat calls
+go through `apiFetch`. Each step of the agent loop gets its own token.
+
+## Other routes
+
+| Routes | Behavior with `mode: none` |
+|---|---|
+| `/logs`, `/logs/stream`, `/metrics`, `GET /unload`, `/running` | Non-browser clients need a key with `operator`, as in upstream. |
+| `/upstream/`, `/comfyui/`, `/audiocpp/` pages | Off by default. `upstreamApps: true` opens them to anyone who passes the proxy. |
+| `/api/mcp` from outside MCP clients | Same as upstream. They need a key with `operator`. |
+| Public routes | No change. |
+| `POST /api/ui/session` | 404. The key sign-in is off. |
+
+## Proxy requirements
+
+The admin must make sure that:
+
+- Only the login proxy can reach llama-swap. This includes every published
+  port.
+- A proxy route that skips the login covers only model paths, such as
+  `/v1/` and `/sdapi/`, or requires a key. A route that skips the login for
+  `/api/` gives `operator` to anyone.
+- With `upstreamApps: true`, a proxy route that skips the login does not
+  cover `/upstream/`, `/comfyui/` or `/audiocpp/`. Keyless requests on those
+  paths get model access without a token.
+- The proxy passes `Authorization` and `X-API-Key` from the browser
+  unchanged, and it adds no `Authorization` header of its own. A proxy that
+  logs users in with HTTP Basic, or that adds a Bearer header, does not work
+  with `mode: none`.
+
+llama-swap cannot enforce these rules, and the guide must say so.
+
+### Reference setup
+
+The design uses this Traefik setup to test each case on paper. It runs one
+llama-swap port, 8080:
+
+- Router A: ``PathPrefix(`/v1/`) && HeaderRegexp(`Authorization`, `^Bearer sk-`)``,
+  priority 100, no login, to port 8080. API keys start with `sk-`.
+- Router B: all other requests for the host, priority 99, through the login
+  middleware, to port 8080.
+
+Walk-through:
+
+1. A user opens `/ui/`. Router B sends the request through the login. The
+   static files are public.
+2. The UI calls `/api/*`. The calls are keyless and same-origin, so the hook
+   gives `operator`, and no sign-in form appears.
+3. The user sends a chat. The UI gets a token through router B. It then
+   sends `/v1/chat/completions` with the token. A token is random, so it can
+   start with `sk-`, and router A can take the request. Either router works,
+   because the hook accepts the token without the login. Only router B can
+   make a token, because the token route is under `/api/`.
+4. An API client sends `Bearer sk-good` through router A. The hook passes it
+   on, and `authFile` checks it. `Bearer sk-wrong` gets a 401.
+5. A user without a login gets the proxy's login page for every request
+   without `Bearer sk-`.
+6. Another site sends a request from a logged-in browser. The request is
+   cross-site, so the hook refuses it. That site cannot make tokens or call
+   `/unload`.
+7. A client sends `Bearer sk-x` with fake browser headers to `/api/version`
+   through router B. It needs a login first. Router A does not take it,
+   because the path is not under `/v1/`.
+
+## Later modes
+
+The `mode` setting leaves room for other ways to know the user:
+
+- `mode: headers`: the hook reads user and group headers, only from listed
+  proxy addresses, and maps users or groups to grants. Keyless requests then
+  get the mapped grants, and tokens carry that user's model limits. All of
+  it fits inside the hook.
+- `mode: oidc`: the hook cannot redirect or set cookies. So the login route
+  and the callback route live outside the hook. The hook checks the session
+  that the callback sets. Tokens work the same way.
+- `mode: password` is not needed. Without the hook, the UI uses upstream's
+  key sign-in.
+
+## Design decisions
+
+| Decision | Reason |
+|---|---|
+| One hook on one port, in place of a second port | The maintainer prefers new auth logic as a hook (see "Maintainer guidance"). A second port adds a listener and a way to pick hook lists, which is not a hook. |
+| Keyless requests get `operator` only | `operator` covers every UI page and no model route. |
+| Tokens for model requests | See "Threat model". A proxy route that skips the login by path does not open the model routes. |
+| One credential per request | The hook never chooses between two credentials. The key hooks judge every key. |
+| Token in `Authorization`, with no prefix | It travels like any API key, and captures already redact the header. A prefix gives an attacker a way to tell tokens from keys. The cost: a proxy that logs users in with HTTP Basic does not work. Upstream has a smaller form of this limit: it ignores the session cookie on any request with `Authorization`, so a Basic-login proxy must remove its header before it forwards. |
+| Only a token cookie with an open token is a credential | A spent cookie, or one that another site on the same domain planted, cannot lock the UI out. |
+| Exact path binding | A Load token cannot open other upstream paths. |
+| No encryption of the token | The token holds no secret. It is a random value that the server looks up. The encrypted cookie in upstream holds a real API key, so it needs encryption. |
+| One use and 120 seconds | One use limits a stolen token to one request. The expiry covers a browser queue. The UI retries once. |
+| Not bound to a request ID | The token comes from an earlier request, so the ID does not exist yet. A one-use token opens exactly one request in any case. The `auth_subject` metadata links each request to its token. |
+| Not bound to a model | Model aliases and selectors resolve after auth. `models` limits what a token can use. |
+| Cookie only for the realtime WebSocket | Browsers cannot set headers on a WebSocket. One cookie name for all requests breaks parallel requests. The cookie path also needs the same-origin test, because `SameSite=Strict` admits other origins on the same site. |
+| Session cookie off with the hook | A stale cookie from an earlier sign-in turns the mode off. |
+| `uiAuth` refused with `tailcat.admin: true` | Tailcat clients do not pass through the login proxy. Refusing the pair keeps one hook chain for every listener. |
+| Token logic in `apiFetch` | No call site changes, and no new call can miss the token. |
+| Upstream app pages off by default | They give model access with no token. The admin turns them on with `upstreamApps`. |
+| Script routes unchanged for non-browser clients | They keep upstream's behavior. |
+
+## Fit with the maintainer's standard
+
+### Maintainer guidance
+
+The maintainer wrote this on issue 1103 about the hook design in PR 1420:
+
+```text
+The new design reduces that risk and reduces maintainer review effort.
+It's easier to approve a new auth hook when it only implements the
+existing interfaces and users can choose to use them or not.
+```
+
+### Hook steps
+
+The hook follows "Adding a hook" in `auth-system.md`:
+
+1. `internal/config/auth.go`: `AuthHookUIAuth`, `AuthUIAuthSettings` with
+   `Validate()`, one line in `authHookSettings`.
+2. `internal/auth/hook_uiauth.go`: the hook and its token table.
+3. `internal/auth/auth.go`: one line in `constructors`.
+4. `docs/config-schema.json`: the enum value and an `if`/`then` branch.
+5. The guide `docs/kb/guides/api-integration/api-keys-and-auth.md`, the
+   commented example in `docs/config.example.yaml`, and tests.
+
+These parts sit outside the hook, because a hook can only return a
+decision:
+
+- `internal/auth/identity.go`: `CredentialUI` and `CredentialUIToken`, with
+  their `String()` cases.
+- `auth.UITokens(hooks)`: finds the `uiAuth` hook through the unexported
+  `namedHook` wrapper. The token route uses it to make tokens and to read
+  the mode. It is a new exported path into one hook's state.
+- `validateAuthHooks`: the "at most one `uiAuth`" rule.
+- The token route and the `X-Llama-Swap-UI-Auth` header on the session
+  check.
+- The session cookie rule and the removal of `Authorization` and `Cookie`
+  in `runAuthChain` and `uiSessionAuthRequests`.
+- The Tailcat rule in configuration load.
+- `SameOriginUIRequest` in `internal/swaputil`.
+- The `auth_subject` metadata in `inflightTracker.Add`.
+- The configuration error for the old top-level `uiAuth` key.
+- The token logic in `apiFetch` and the realtime change in the UI.
+
+## Removed from the fork
+
+- The `-listen-ui` flag, `listen_ui.go` and `internal/server/listen_ui.go`,
+  and the `LLAMA_SWAP_LISTEN_UI` docker variable.
+- The top-level `uiAuth` key, `EffectiveUIAuth()`, `uiAuthHooks`,
+  `auth.NewHooksFor`, and the `uiAuth` `$ref` in
+  `docs/config-schema.json`.
+- `ServeUIHTTP`, the UI context mark, `refuseCrossOriginWebSocket`, and the
+  main-port 404 for `/ui/`. The same-origin test on the token cookie covers
+  cross-origin WebSockets.
+- The "Listeners and uiAuth" section of `auth-system.md`, and its
+  architecture bullets for `listen_ui.go` and `EffectiveUIAuth`.
+- The guide section on `-listen-ui`.
+
+Configuration change for users of `v282-combined`:
+
+```yaml
+# before (two ports, -listen-ui 0.0.0.0:8081)
+apiKeys: ["sk-..."]
+uiAuth:
+  - use: allow
+
+# after (one port, no -listen-ui)
+auth:
+  - use: uiAuth
+    settings:
+      mode: none
+  - use: apiKeys
+    settings:
+      keys: ["sk-..."]
+```
+
+## How we test it
+
+### Automated tests
+
+`internal/auth`, `TestAuth_UIAuth...`:
+
+- A keyless same-origin request is allowed with `operator` only.
+- A keyless cross-site request returns Pass. A keyless request with no
+  browser headers returns Pass.
+- A token is allowed once. A second use, an expired token, a token with the
+  wrong method and a token on the wrong path return Deny.
+- A token in `Authorization` together with `X-API-Key` returns Pass.
+- A token cookie on a cross-origin request returns Deny.
+- A token cookie that holds no open token is ignored. A keyless same-origin
+  request with it is allowed, and a token in `Authorization` with it is
+  allowed.
+- Two requests with one token at the same time: exactly one passes.
+- An unknown Bearer value returns Deny, and the next hook still runs.
+- Expired tokens leave the table on the next mint or lookup.
+- `upstreamApps` adds `upstream` and `models`.
+- Constructor and `Validate` errors: an unknown mode, an empty or bad
+  pattern.
+
+`internal/config`: `settings` decode and errors, two `uiAuth` hooks refused
+(also across `-config-dir` files), `uiAuth` with `tailcat.admin: true`
+refused, the old top-level `uiAuth` key refused, schema cases in
+`TestConfig_SchemaChecksAuthHooks`.
+
+`internal/server`:
+
+- Keyless same-origin `/api/version` returns 200. Keyless `/v1/models`
+  returns 403.
+- The token route refuses an API key with `operator`. It refuses a path
+  without the `inference` grant, and an upstream path deeper than
+  `/upstream/<model>/`. If the token table is full, it answers 429.
+- A token request reaches a test model server without `Authorization` or
+  `Cookie`. The same holds for a test peer.
+- The realtime token cookie opens one WebSocket. A cross-origin WebSocket
+  with the cookie gets a 401.
+- A stale `llama-swap-ui-session` cookie with a valid key does not change
+  the result of a keyless same-origin request.
+- `POST /api/ui/session` returns 404 with the hook.
+- A keyless same-origin request to a model route on a Tailcat listener
+  without `admin` gets a 403. (The `tailcat.admin` refusal is tested in
+  `internal/config`.)
+- The in-flight entry of a token request has `auth_subject`. The entry of a
+  key request has none.
+- `TestServer_RouteAccess` lists `POST /api/ui/token`.
+- A Load token for a model ID with a space opens `/upstream/<model>/`.
+- The token route logs each new token with its name and client address.
+- Without the hook, every existing auth test passes with no change.
+  `TestServer_RouteAccess` builds its server with a `uiAuth` hook, so that
+  the token route is in the table.
+
+UI:
+
+- `apiFetch` gets a token only in `none` mode and only for paths under
+  `/v1/`, `/sdapi/` or `/upstream/`.
+- `apiFetch` matches `v1/chat/completions` without a leading `/`, and a
+  path with a query string.
+- `apiFetch` retries once on 401 before `recheckSession`, and not for a
+  body that cannot be sent twice.
+- The realtime page mints again and reconnects once after a socket closes
+  before `open`.
+
+`make test-dev` must pass.
+
+### Manual tests with curl
+
+Run a dev server with `mode: none` and an `apiKeys` hook with `sk-good`.
+Each row is one request. The headers column lists only the headers that the
+request sends.
+
+| Request | Headers | Expected |
+|---|---|---|
+| `GET /api/version` | none | 401 |
+| `GET /api/version` | `Sec-Fetch-Site: same-origin` | 200 |
+| `GET /api/version` | `Sec-Fetch-Site: cross-site` | 401 |
+| `GET /v1/models` | `Sec-Fetch-Site: same-origin` | 403 |
+| `GET /v1/models` | `Authorization: Bearer sk-good` | 200 |
+| `GET /v1/models` | `Authorization: Bearer sk-wrong` | 401 |
+| `GET /metrics` | none | 401 |
+| `GET /metrics` | `Authorization: Bearer sk-good` | 200 |
+| `POST /api/ui/token` | `Sec-Fetch-Site: same-origin` | 200 with a token |
+| `POST /api/ui/token` | `Authorization: Bearer sk-good` | 403 |
+| `POST /api/ui/session` | `Sec-Fetch-Site: same-origin` | 404 |
+| `POST /v1/chat/completions` | a new token for that path | 200 |
+| The same request again | the same token | 401 |
+| `GET /v1/models` | a token made for `/v1/chat/completions` | 401 |
+| `POST /v1/chat/completions` | a token older than 120 seconds | 401 |
+
+Then remove the hook from the configuration and run the same requests. Each
+request without a key gets a 401, and the token route returns 404. The one
+exception is the keyless `POST /api/ui/session`: upstream's sign-in check
+refuses a sign-in without a Bearer key with a 403 before the hook chain
+runs.
+
+### Manual tests in a browser
+
+Run the same server behind a login proxy, with `mode: none`:
+
+1. Open `/ui/`. The proxy asks for a login. Then the UI loads with no
+   sign-in form.
+2. Send a chat on the Playground. The reply streams.
+3. Send several chats at once on the parallel test page. Each one works.
+4. Ask a question on the Help page. The agent calls its tools and answers.
+5. Use the speech, transcription, image and realtime pages. Each one works.
+6. Press Load on the Models page. The model loads.
+7. Open an upstream app link. It returns 403. Set `upstreamApps: true`, and
+   the app opens.
+8. Open the in-flight list during a chat. The request shows
+   `auth_subject: ui-token-<n>`.
+
+Then remove the hook. The UI shows the sign-in form. After a sign-in with an
+`operator`, `inference` and `model` key, steps 2 to 6 work as before.
+
+### Tests through the proxy
+
+Run these from a network that no proxy rule lets through without a login.
+While logged in, also send a Playground chat. It shows that the proxy passes
+the token in `Authorization`.
+
+| Request | Expected |
+|---|---|
+| Open `/ui/` with no login | The proxy's login page |
+| `curl /v1/models` with no key | The proxy's login page |
+| `curl /v1/models` with `Bearer sk-wrong` | 401 from llama-swap |
+| `curl /v1/models` with `Bearer sk-good` | The model list |

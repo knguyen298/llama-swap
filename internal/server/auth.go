@@ -26,8 +26,10 @@ func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middl
 	return runAuthChain(hooks, true, logger)
 }
 
-// runAuthChain is CreateAuthMiddleware. With acceptSession false the UI
-// session cookie is removed but not read.
+// runAuthChain is CreateAuthMiddleware. routes() passes acceptSession false
+// for a chain with a uiAuth hook: the UI session cookie is then removed
+// without being read, and no cookie reaches the handler (see
+// uiSessionAuthRequests).
 func runAuthChain(hooks []auth.Hook, acceptSession bool, logger *logmon.Monitor) chain.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +50,11 @@ func runAuthChain(hooks []auth.Hook, acceptSession bool, logger *logmon.Monitor)
 				if id.Credential() == auth.CredentialBasic && isCrossSiteBasicAuth(r) {
 					swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
 					return
+				}
+				// A spent token must not reach a model server or peer as a key.
+				if id.Credential() == auth.CredentialUIToken && r.Header.Get("Authorization") != "" {
+					r = r.Clone(r.Context())
+					r.Header.Del("Authorization")
 				}
 				next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
 				return
@@ -81,13 +88,7 @@ func isCrossSiteBasicAuth(r *http.Request) bool {
 	if !strings.EqualFold(scheme, "basic") {
 		return false
 	}
-	return isCrossSiteRequest(r)
-}
 
-// isCrossSiteRequest reports a browser request that another site started,
-// from fetch metadata or, without it, from Origin. A request with neither,
-// such as one from a non-browser client, is not cross-site.
-func isCrossSiteRequest(r *http.Request) bool {
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "same-origin", "none":
 		return false

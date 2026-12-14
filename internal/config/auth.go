@@ -16,6 +16,7 @@ const (
 	AuthHookAllow    AuthHookName = "allow"
 	AuthHookAPIKeys  AuthHookName = "apiKeys"
 	AuthHookAuthFile AuthHookName = "authFile"
+	AuthHookUIAuth   AuthHookName = "uiAuth"
 )
 
 // AuthHookSettings is one auth hook's settings. The concrete type depends on
@@ -38,6 +39,7 @@ var authHookSettings = map[AuthHookName]func() AuthHookSettings{
 	AuthHookAllow:    nil,
 	AuthHookAPIKeys:  func() AuthHookSettings { return &AuthAPIKeysSettings{} },
 	AuthHookAuthFile: func() AuthHookSettings { return &AuthAuthFileSettings{} },
+	AuthHookUIAuth:   func() AuthHookSettings { return &AuthUIAuthSettings{} },
 }
 
 // AuthHookNames lists the known auth hooks, sorted.
@@ -80,6 +82,43 @@ func (s *AuthAuthFileSettings) Validate() error {
 	}
 	if !filepath.IsAbs(s.Path) {
 		return fmt.Errorf("settings.path: %q must be an absolute path", s.Path)
+	}
+	return nil
+}
+
+// UIAuthModeNone means that a reverse proxy in front of llama-swap logs users
+// in, so the uiAuth hook trusts every request from the UI's own page.
+const UIAuthModeNone = "none"
+
+// AuthUIAuthSettings are the settings of the uiAuth hook.
+type AuthUIAuthSettings struct {
+	// Mode says how the hook knows the user.
+	Mode string `yaml:"mode"`
+	// UpstreamApps also gives keyless UI requests the upstream grant, which
+	// opens the upstream app pages.
+	UpstreamApps bool `yaml:"upstreamApps"`
+	// Models are the model patterns that UI tokens and the upstream app
+	// pages may use. nil means every model.
+	Models []string `yaml:"models"`
+}
+
+func (s *AuthUIAuthSettings) Validate() error {
+	switch s.Mode {
+	case UIAuthModeNone:
+	case "":
+		return fmt.Errorf("settings.mode: required; the only mode is %q", UIAuthModeNone)
+	default:
+		return fmt.Errorf("settings.mode: unknown mode %q; the only mode is %q", s.Mode, UIAuthModeNone)
+	}
+	// An empty list would read as "no models" to some and "every model" to
+	// others, so it is refused.
+	if s.Models != nil && len(s.Models) == 0 {
+		return fmt.Errorf("settings.models: list at least one pattern, or leave models out for every model")
+	}
+	for i, p := range s.Models {
+		if strings.TrimSpace(p) == "" {
+			return fmt.Errorf("settings.models[%d]: model pattern cannot be empty", i)
+		}
 	}
 	return nil
 }
@@ -174,55 +213,54 @@ func (c Config) EffectiveAuth() []AuthHook {
 	}
 }
 
-// EffectiveUIAuth returns the auth chain for the -listen-ui listener: uiAuth
-// as configured, or EffectiveAuth when uiAuth is not set.
-func (c Config) EffectiveUIAuth() []AuthHook {
-	if c.UIAuth != nil {
-		return c.UIAuth
-	}
-	return c.EffectiveAuth()
-}
-
-// validateAuth checks the auth chains as a whole: the relation of auth to
-// apiKeys, hook order, and each hook's settings.
+// validateAuth checks the auth chain as a whole: its relation to apiKeys,
+// hook order, and each hook's settings.
 func validateAuth(c Config) error {
-	if c.Auth != nil && len(c.RequiredAPIKeys) > 0 {
-		return fmt.Errorf("apiKeys and auth cannot both be set; move the keys into an apiKeys hook under auth")
-	}
-	if err := validateAuthHooks("auth", c.Auth); err != nil {
-		return err
-	}
-	return validateAuthHooks("uiAuth", c.UIAuth)
-}
-
-// validateAuthHooks checks one hook list. key is its config key, used in
-// error messages. A nil list is not configured and is valid.
-func validateAuthHooks(key string, hooks []AuthHook) error {
-	if hooks == nil {
+	if c.Auth == nil {
 		return nil
 	}
-	if len(hooks) == 0 {
-		return fmt.Errorf("%s: must list at least one hook", key)
+	if len(c.RequiredAPIKeys) > 0 {
+		return fmt.Errorf("apiKeys and auth cannot both be set; move the keys into an apiKeys hook under auth")
 	}
+	return validateAuthHooks(c.Auth, c.Tailcat)
+}
+
+// validateAuthHooks checks each hook of a non-nil auth list.
+func validateAuthHooks(hooks []AuthHook, tailcat *TailcatConfig) error {
+	if len(hooks) == 0 {
+		return fmt.Errorf("auth: must list at least one hook")
+	}
+	uiAuth := -1
 	for i, h := range hooks {
 		newSettings, known := authHookSettings[h.Use]
 		if !known {
-			return fmt.Errorf("%s[%d]: unknown hook %q (valid: %s)", key, i, h.Use, joinAuthHookNames())
+			return fmt.Errorf("auth[%d]: unknown hook %q (valid: %s)", i, h.Use, joinAuthHookNames())
 		}
 		if (newSettings == nil) != (h.Settings == nil) {
 			if h.Settings == nil {
-				return fmt.Errorf("%s[%d] (%s): settings are required", key, i, h.Use)
+				return fmt.Errorf("auth[%d] (%s): settings are required", i, h.Use)
 			}
-			return fmt.Errorf("%s[%d] (%s): takes no settings", key, i, h.Use)
+			return fmt.Errorf("auth[%d] (%s): takes no settings", i, h.Use)
 		}
 		if h.Settings != nil {
 			if err := h.Settings.Validate(); err != nil {
-				return fmt.Errorf("%s[%d] (%s): %w", key, i, h.Use, err)
+				return fmt.Errorf("auth[%d] (%s): %w", i, h.Use, err)
 			}
 		}
 		if h.Use == AuthHookAllow && i != len(hooks)-1 {
-			return fmt.Errorf("%s[%d] (allow): must be the last hook; the hooks after it would never run", key, i)
+			return fmt.Errorf("auth[%d] (allow): must be the last hook; the hooks after it would never run", i)
 		}
+		if h.Use == AuthHookUIAuth {
+			if uiAuth >= 0 {
+				return fmt.Errorf("auth[%d] (uiAuth): only one uiAuth hook is allowed, auth[%d] is one already", i, uiAuth)
+			}
+			uiAuth = i
+		}
+	}
+	// Tailcat clients do not pass through the login proxy, so they must not
+	// get operator from browser headers they can fake.
+	if uiAuth >= 0 && tailcat != nil && tailcat.Admin {
+		return fmt.Errorf("auth[%d] (uiAuth): cannot be used with tailcat.admin: true", uiAuth)
 	}
 	return nil
 }

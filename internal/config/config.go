@@ -276,10 +276,6 @@ type Config struct {
 	// cannot be combined with RequiredAPIKeys. See EffectiveAuth.
 	Auth []AuthHook `yaml:"auth"`
 
-	// UIAuth is the auth chain for requests on the -listen-ui listener; nil
-	// when not configured. See EffectiveUIAuth.
-	UIAuth []AuthHook `yaml:"uiAuth"`
-
 	// support remote peers, see issue #433, #296
 	Peers PeerDictionaryConfig `yaml:"peers"`
 
@@ -293,10 +289,6 @@ type Config struct {
 	// It is runtime state, not user configuration, so it must never appear in
 	// rendered configuration output.
 	tailcatEnabled bool
-
-	// uiListenerEnabled records whether this process started a -listen-ui
-	// listener. Like tailcatEnabled, it is runtime state.
-	uiListenerEnabled bool
 }
 
 // SetTailcatEnabled records whether this process has a Tailcat listener.
@@ -308,17 +300,6 @@ func (c *Config) SetTailcatEnabled(enabled bool) {
 // TailcatEnabled reports whether this process has a Tailcat listener.
 func (c Config) TailcatEnabled() bool {
 	return c.tailcatEnabled
-}
-
-// SetUIListenerEnabled records whether this process has a -listen-ui
-// listener. main owns this startup-only setting.
-func (c *Config) SetUIListenerEnabled(enabled bool) {
-	c.uiListenerEnabled = enabled
-}
-
-// UIListenerEnabled reports whether this process has a -listen-ui listener.
-func (c Config) UIListenerEnabled() bool {
-	return c.uiListenerEnabled
 }
 
 // MaxRequestBodyBytes returns MaxRequestBodyMB in bytes. Configs not built by

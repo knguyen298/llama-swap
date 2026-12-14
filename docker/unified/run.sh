@@ -12,7 +12,6 @@
 #   -tls-cert-file   LLAMA_SWAP_TLS_CERT_FILE
 #   -tls-key-file    LLAMA_SWAP_TLS_KEY_FILE
 #   -listen-tailcat  LLAMA_SWAP_LISTEN_TAILCAT
-#   -listen-ui       LLAMA_SWAP_LISTEN_UI
 #   -watch-config    LLAMA_SWAP_WATCH_CONFIG    (boolean)
 #
 # An unset or empty variable contributes nothing, so the flag keeps whatever
@@ -47,7 +46,7 @@ fi
 
 # Flags that take a value, and flags that are on/off. Keep both lists in sync
 # with the flag definitions in llama-swap.go.
-STRING_FLAGS=(config config-dir listen tls-cert-file tls-key-file listen-tailcat listen-ui)
+STRING_FLAGS=(config config-dir listen tls-cert-file tls-key-file listen-tailcat)
 BOOL_FLAGS=(watch-config)
 
 env_name() {
