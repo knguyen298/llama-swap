@@ -225,7 +225,7 @@ web UI and keep API keys for API clients. Start llama-swap with a second
 listener:
 
 ```console
-$ llama-swap -config config.yaml -listen :8080 -listen-ui :8081
+$ llama-swap -config config.yaml -listen 127.0.0.1:8080 -listen-ui 127.0.0.1:8081
 ```
 
 Both listeners serve the same routes. The difference is the auth chain:
@@ -245,22 +245,38 @@ uiAuth:
   - use: allow
 ```
 
-While `-listen-ui` is set, the main listener accepts only a key that the
-client sends itself (`Authorization`, `x-api-key` or Basic). It ignores the
-web UI's sign-in cookie. If you open `/ui/` on the main listener, you get
-`404 not found: the web UI is served on the -listen-ui address`. Open the web
-UI through the proxy.
+What each listener does while `-listen-ui` is set:
 
-Both listeners take a TCP address or `unix:///absolute/path`, and both use
-TLS when `-tls-cert-file` and `-tls-key-file` are set. In the docker image,
-set `LLAMA_SWAP_LISTEN_UI`. Tailcat clients always use `auth`.
+- The main listener accepts only a key that the client sends itself
+  (`Authorization`, `x-api-key` or Basic). It ignores the web UI's sign-in
+  cookie. If you open `/ui/` there, you get `404 not found: the web UI is
+  served on the -listen-ui address`. Open the web UI through the proxy.
+- The main listener still serves `/api/*`, `/logs`, `/metrics` and the other
+  operator pages to keys with the `operator` grant. Only the proxy's routing
+  keeps those paths off the public API route.
+- The UI listener refuses requests that another site starts. See
+  [Requests from other sites](#requests-from-other-sites-on-the-ui-listener).
+- The UI listener removes all cookies before a request goes to a model
+  server, a peer or an `/upstream/` app. Apps under `/upstream/` on the UI
+  listener get no cookies.
+
+Both listeners take a TCP address or `unix:///absolute/path`. They share
+`-tls-cert-file` and `-tls-key-file`: with TLS set, both use it, and the
+proxy must use `https://` for both. In the docker image, set
+`LLAMA_SWAP_LISTEN_UI`. Tailcat clients always use `auth`.
+
+**In Docker**, `127.0.0.1` inside the container is not reachable from the
+proxy's container. Put both containers on one Docker network, listen on
+`0.0.0.0:8081` inside the container, and do not publish port 8081 (no
+`ports:` entry for it).
 
 ### A Traefik layout
 
 The proxy sends API clients that carry a key to the main listener. It sends
-everything else through the login to the UI listener. This example is Traefik
-v3 dynamic configuration. Traefik v2 calls the matcher `HeadersRegexp`.
-`authelia` is the `forwardAuth` middleware that you already use.
+everything else through the login to the UI listener. This example is
+Traefik v3 dynamic configuration. Traefik v2 calls the matcher
+`HeadersRegexp`. `authelia` is the `forwardAuth` middleware that you
+already use.
 
 ```yaml
 http:
@@ -277,33 +293,62 @@ http:
   services:
     llama-swap-main:
       loadBalancer:
-        servers: [{url: "http://llama-swap:8080"}]
+        servers: [{url: "http://127.0.0.1:8080"}]
     llama-swap-ui:
       loadBalancer:
-        servers: [{url: "http://llama-swap:8081"}]
+        servers: [{url: "http://127.0.0.1:8081"}]
 ```
 
-The rule matches keys that start with `sk-`. Change it if your keys do not.
-Add other paths that API clients use, such as `/upstream/`, to the first
-router.
+- The rule matches keys that start with `sk-`. Change it if your keys do not.
+- Clients that send the key as `x-api-key` or with Basic auth do not match
+  that rule. They go to the login router and fail there. Add a rule for them
+  if you need one.
+- Add other paths that API clients use, such as `/upstream/`, to the first
+  router.
+- llama-swap needs no `authResponseHeaders` from Authelia. Leave `Remote-*`
+  headers out of the `forwardAuth` middleware that you use for llama-swap.
+  llama-swap passes request headers on to model servers and peers.
+- Keep Traefik's default `passHostHeader: true`. The checks for requests
+  from other sites compare `Origin` with the `Host` header.
 
-What goes wrong:
+### Requests from other sites on the UI listener
+
+The proxy's login cookie goes with every request to its host, including
+requests that a page on another site starts. So the UI listener refuses
+these with `403`:
+
+- A request that a hook allowed with no key of its own (the `allow` hook),
+  when the browser marks it as started by another site (`Sec-Fetch-Site:
+  cross-site` or `same-site`). A link from another site to `/ui/` still
+  opens the web UI. A browser without fetch metadata gets the 403 when
+  `Origin` differs from `Host` on a request that is not a GET or HEAD.
+- A WebSocket upgrade whose `Origin` differs from `Host`, with any
+  credential.
+
+Requests with neither `Sec-Fetch-Site` nor `Origin`, such as a script
+through the proxy, are not refused.
+
+### What goes wrong
 
 - **The UI listener is reachable without the proxy.** With `allow`, anyone
   who can reach that port gets the whole web UI, including inference, model
-  unloads and logs. Do not publish the port. Keep it on a network that only
-  the proxy can reach. llama-swap logs a warning at startup when the UI
-  listener has no auth.
+  unloads and logs. Bind it to loopback, or in Docker do not publish it.
+  At startup llama-swap logs a warning that names the address and says if
+  it is not loopback.
+- **A proxy rule that skips the login points at the UI listener.** If you
+  already have a rule that skips the login for `/v1/` or `/api/`, point it
+  at the main listener. On the UI listener with `allow`, that rule opens
+  those paths to everyone.
 - **A web UI request goes to the main listener.** The web UI sends no key,
   so the main listener answers `401`. For example, the Playground calls
   `/v1/chat/completions`. If the first router matches it, the Playground
   fails with a 401. Keep the `Authorization` check in that rule.
-- **Links from other sites.** When `allow` lets a request in, llama-swap
-  has no credential to check, so it makes no cross-site check. The
-  `SameSite` setting of the proxy's login cookie decides which requests that
-  other sites start carry the login. With `Lax`, a link from another site to
-  `/unload` runs.
-- **`uiAuth` without `-listen-ui`** does nothing. llama-swap logs a warning.
+- **The proxy changes the `Host` header** (`passHostHeader: false` in
+  Traefik). Then `Origin` no longer matches `Host`. WebSocket connections
+  from the web UI get `403`, and so do requests that change state from
+  browsers without fetch metadata.
+- **`uiAuth` without `-listen-ui`** does nothing. llama-swap logs a warning,
+  and does not read files that `uiAuth` names.
 - With `-config-dir`, `uiAuth` lists from several files are joined in
   filename order, like `auth`.
 
