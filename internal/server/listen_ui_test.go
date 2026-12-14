@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,9 +12,12 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/logmon"
+	"github.com/mostlygeek/llama-swap/internal/store/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +74,10 @@ func TestServer_ListenersUseTheirAuthChain(t *testing.T) {
 		{"ui", s.ServeUIHTTP, uiHook, mainHook},
 	}
 	for pattern, need := range s.routeAccess {
+		if _, matched := s.mux.Handler(routeRequest(pattern)); matched != pattern {
+			t.Errorf("the sample request for %q matched %q; fix routeRequest", pattern, matched)
+			continue
+		}
 		for _, l := range listeners {
 			mainHook.calls, uiHook.calls = 0, 0
 			w := httptest.NewRecorder()
@@ -102,6 +110,46 @@ func TestServer_TailcatIsNeverUIRequest(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 	assert.Equal(t, 1, mainHook.calls)
 	assert.Zero(t, uiHook.calls)
+}
+
+// TestServer_NewBuildsUIAuthHooks checks the hooks New builds, which startup
+// and config reloads use.
+func TestServer_NewBuildsUIAuthHooks(t *testing.T) {
+	newServer := func(cfg config.Config) *Server {
+		cfg.HealthCheckTimeout = 15
+		cfg.SetUIListenerEnabled(true)
+		st, err := sqlite.New("", "")
+		require.NoError(t, err)
+		t.Cleanup(func() { st.Close() })
+		s, err := New(cfg, logmon.NewGroup(io.Discard, true, true, true), nil, st, BuildInfo{}, nil, nil, nil, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { s.Shutdown(time.Second) })
+		return s
+	}
+	version := func(serve func(http.ResponseWriter, *http.Request), key string) int {
+		r := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		serve(w, r)
+		return w.Code
+	}
+
+	open := newServer(config.Config{
+		RequiredAPIKeys: []string{"k1"},
+		UIAuth:          []config.AuthHook{{Use: config.AuthHookAllow}},
+	})
+	assert.Equal(t, http.StatusOK, version(open.ServeUIHTTP, ""), "uiAuth allow, UI listener")
+	assert.Equal(t, http.StatusUnauthorized, version(open.ServeHTTP, ""), "uiAuth allow, main listener")
+
+	same := newServer(config.Config{RequiredAPIKeys: []string{"k1"}})
+	assert.Equal(t, http.StatusUnauthorized, version(same.ServeUIHTTP, ""), "uiAuth unset, UI listener without a key")
+	assert.Equal(t, http.StatusOK, version(same.ServeUIHTTP, "k1"), "uiAuth unset, UI listener with a key")
+
+	_, err := New(config.Config{UIAuth: []config.AuthHook{{Use: config.AuthHookAuthFile, Settings: &config.AuthAuthFileSettings{Path: "/does/not/exist.yaml"}}}},
+		logmon.NewGroup(io.Discard, true, true, true), nil, nil, BuildInfo{}, nil, nil, nil, nil)
+	assert.ErrorContains(t, err, "uiAuth[0] (authFile)")
 }
 
 func TestServer_UIListenerOffWithoutFlag(t *testing.T) {
