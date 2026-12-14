@@ -35,22 +35,6 @@ var uiSessionCipher = sync.OnceValue(func() cipher.AEAD {
 	return aead
 })
 
-func sameOriginUIRequest(r *http.Request) bool {
-	switch r.Header.Get("Sec-Fetch-Site") {
-	case "same-origin", "none":
-		return true
-	case "":
-		source := r.Header.Get("Origin")
-		if source == "" {
-			source = r.Referer()
-		}
-		u, err := url.Parse(source)
-		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
-	default:
-		return false
-	}
-}
-
 func newUISessionHandler(authMW chain.Middleware) http.Handler {
 	limits := newUISignInLimits()
 	signIn := limitUISignIn(func(peer string) bool {
@@ -80,7 +64,7 @@ func newUISessionHandler(authMW chain.Middleware) http.Handler {
 func limitUISignIn(allow func(peer string) bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, source := swaputil.ExtractAPIKeyWithSource(r)
-		if !sameOriginUIRequest(r) || source != swaputil.KeySourceBearer {
+		if !swaputil.SameOriginUIRequest(r) || source != swaputil.KeySourceBearer {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -135,7 +119,7 @@ func uiSessionAuthRequests(r *http.Request) (request, credentials *http.Request)
 	}
 
 	if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" ||
-		!sameOriginUIRequest(r) {
+		!swaputil.SameOriginUIRequest(r) {
 		return clean, clean
 	}
 	value, err := base64.RawURLEncoding.DecodeString(session.Value)
