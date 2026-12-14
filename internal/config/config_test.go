@@ -44,6 +44,83 @@ groups:
 	assert.Contains(t, err.Error(), "model member model2 is used in multiple groups:")
 }
 
+func TestConfig_GroupMemberIsNotAlias(t *testing.T) {
+	models := `
+models:
+  model1:
+    cmd: path/to/cmd --arg1 one
+    proxy: "http://localhost:8080"
+    aliases:
+      - m1
+  model2:
+    cmd: path/to/cmd --arg1 one
+    proxy: "http://localhost:8081"
+`
+	tests := map[string]string{
+		"top-level groups": `
+groups:
+  group1:
+    swap: false
+    exclusive: false
+    members: ["m1"]
+`,
+		"routing groups": `
+routing:
+  router:
+    use: group
+    settings:
+      groups:
+        group1:
+          swap: false
+          exclusive: false
+          members: ["m1"]
+`,
+	}
+	for name, groups := range tests {
+		t.Run(name, func(t *testing.T) {
+			// groups are keyed by model ID: an alias member would leave model1
+			// in the default group and group1's settings would never apply
+			_, err := LoadConfigFromReader(strings.NewReader(models + groups))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "model member m1 in group group1 is an alias of model1")
+		})
+	}
+}
+
+func TestConfig_GroupMemberIsDefined(t *testing.T) {
+	models := `
+models:
+  model1:
+    cmd: path/to/cmd --arg1 one
+    proxy: "http://localhost:8080"
+`
+	tests := map[string]string{
+		"top-level groups": `
+groups:
+  group1:
+    members: ["model1", "modle1"]
+`,
+		"routing groups": `
+routing:
+  router:
+    use: group
+    settings:
+      groups:
+        group1:
+          members: ["model1", "modle1"]
+`,
+	}
+	for name, groups := range tests {
+		t.Run(name, func(t *testing.T) {
+			// the group router creates a process for every member and stops
+			// with "no model config" at startup, so -validate must catch it
+			_, err := LoadConfigFromReader(strings.NewReader(models + groups))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "model member modle1 in group group1 is not a defined model")
+		})
+	}
+}
+
 func TestConfig_ModelAliasesAreUnique(t *testing.T) {
 	content := `
 models:
@@ -76,6 +153,18 @@ models:
     aliases: [self-alias-demo]
 `))
 	require.EqualError(t, err, "model self-alias-demo alias must not equal its own model ID")
+}
+
+func TestConfig_ModelAliasConflictsWithAnotherModelID(t *testing.T) {
+	_, err := LoadConfigFromReader(strings.NewReader(`
+models:
+  local-chat:
+    proxy: "http://127.0.0.1:8080"
+    aliases: [chat]
+  chat:
+    proxy: "http://127.0.0.1:8081"
+`))
+	require.EqualError(t, err, `model local-chat alias "chat" conflicts with an existing model ID`)
 }
 
 func TestConfig_StorePath(t *testing.T) {
@@ -1863,6 +1952,68 @@ peers:
 	assert.Equal(t, 90, peerConfig.Timeouts.IdleConn)
 }
 
+func TestConfig_TimeoutsNotNegative(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "model connect",
+			yaml: `
+models:
+  model1:
+    cmd: test-server --port ${PORT}
+    timeouts:
+      connect: -1
+`,
+			wantErr: "model model1: timeouts.connect must be >= 0",
+		},
+		{
+			name: "model tlsHandshake",
+			yaml: `
+models:
+  model1:
+    cmd: test-server --port ${PORT}
+    timeouts:
+      tlsHandshake: -1
+`,
+			wantErr: "model model1: timeouts.tlsHandshake must be >= 0",
+		},
+		{
+			name: "peer connect",
+			yaml: `
+peers:
+  peer1:
+    proxy: http://example.com
+    models: [model1]
+    timeouts:
+      connect: -1
+`,
+			wantErr: "timeouts.connect must be >= 0",
+		},
+		{
+			name: "peer tlsHandshake",
+			yaml: `
+peers:
+  peer1:
+    proxy: https://example.com
+    models: [model1]
+    timeouts:
+      tlsHandshake: -1
+`,
+			wantErr: "timeouts.tlsHandshake must be >= 0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadConfigFromReader(strings.NewReader(tt.yaml))
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
 // twoModels is a minimal models block reused by the routing tests below.
 const twoModels = `
 models:
@@ -2032,4 +2183,47 @@ routing:
 	cfg, err := LoadConfigFromReader(strings.NewReader(yaml))
 	require.NoError(t, err)
 	assert.Equal(t, 5, cfg.Routing.Scheduler.Settings.Fifo.Priority["gemma"])
+}
+
+func TestConfig_Routing_FifoPriorityAlias(t *testing.T) {
+	yaml := `
+models:
+  gemma:
+    cmd: echo gemma
+    proxy: http://localhost:8080
+    aliases: [g]
+  qwen:
+    cmd: echo qwen
+    proxy: http://localhost:8081
+routing:
+  scheduler:
+    settings:
+      fifo:
+        priority:
+          g: 5
+`
+	cfg, err := LoadConfigFromReader(strings.NewReader(yaml))
+	require.NoError(t, err)
+	// the scheduler looks up priorities by model ID, not by alias
+	assert.Equal(t, map[string]int{"gemma": 5}, cfg.Routing.Scheduler.Settings.Fifo.Priority)
+}
+
+func TestConfig_Routing_FifoPriorityAliasAndModel(t *testing.T) {
+	yaml := `
+models:
+  gemma:
+    cmd: echo gemma
+    proxy: http://localhost:8080
+    aliases: [g]
+routing:
+  scheduler:
+    settings:
+      fifo:
+        priority:
+          g: 5
+          gemma: 1
+`
+	_, err := LoadConfigFromReader(strings.NewReader(yaml))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than once")
 }

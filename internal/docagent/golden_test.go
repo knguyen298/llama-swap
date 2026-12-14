@@ -17,7 +17,7 @@ func repoFS(t *testing.T) fs.FS {
 
 func repoDocs(t *testing.T) *Docs {
 	t.Helper()
-	schema, err := os.ReadFile("../../config-schema.json")
+	schema, err := os.ReadFile("../../docs/config-schema.json")
 	if err != nil {
 		t.Fatalf("read config schema: %v", err)
 	}
@@ -170,8 +170,8 @@ func TestDocs_RealConfigExample_SectionKeys(t *testing.T) {
 		"metricsMaxInMemory", "captureBuffer", "ui", "performance", "helpagent", "startPort",
 		"sendLoadingState", "includeAliasesInList", "globalTTL", "unloadTimeout",
 		"globalConcurrencyLimit", "maxRequestBodyMB", "macros", "apiKeys",
-		"auth", "security", "tailcat", "upstream", "profiles", "selectors",
-		"models", "hooks", "routing", "peers",
+		"security", "tailcat", "upstream", "profiles", "selectors", "models",
+		"hooks", "routing", "peers",
 	}
 
 	for _, key := range want {

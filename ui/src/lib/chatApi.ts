@@ -1,6 +1,6 @@
 import type { ChatMessage, ContentPart } from "./types";
 import { playgroundSessionHeaders } from "./playgroundSession";
-import { apiUrl } from "./apiPath";
+import { apiFetch } from "./uiAuth";
 
 export type Endpoint = "v1/chat/completions" | "v1/messages" | "v1/responses";
 
@@ -334,11 +334,11 @@ export function normalizeResponsesStop(event: string, response: unknown): string
 // Exported for tests.
 export function parseChatCompletionsLine(line: string): StreamChunk | null {
   const trimmed = line.trim();
-  if (!trimmed || !trimmed.startsWith("data: ")) {
+  if (!trimmed.startsWith("data:")) {
     return null;
   }
 
-  const data = trimmed.slice(6);
+  const data = trimmed.slice(5).trimStart();
   if (data === "[DONE]") {
     return { content: "", done: true };
   }
@@ -425,7 +425,7 @@ async function* parseMessagesStream(
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
+    const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop() || "";
 
     for (const block of blocks) {
@@ -473,7 +473,7 @@ async function* parseResponsesStream(
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
+    const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop() || "";
 
     for (const block of blocks) {
@@ -539,7 +539,7 @@ export async function* streamChatCompletion(
   const endpoint = options?.endpoint ?? "v1/chat/completions";
   const send = (timingsPerToken: boolean) => {
     const { url, body } = buildRequest(endpoint, model, messages, { ...options, timingsPerToken });
-    return fetch(apiUrl(url), {
+    return apiFetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

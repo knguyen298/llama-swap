@@ -127,6 +127,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			if alias == modelName {
 				return Config{}, fmt.Errorf("model %s alias must not equal its own model ID", modelName)
 			}
+			if _, found := config.Models[alias]; found {
+				return Config{}, fmt.Errorf("model %s alias %q conflicts with an existing model ID", modelName, alias)
+			}
 			if _, found := config.aliases[alias]; found {
 				return Config{}, fmt.Errorf("duplicate alias %s found in model: %s", alias, modelName)
 			}
@@ -172,6 +175,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
 		}
 		if err := validateModelCapacity(modelConfig); err != nil {
+			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
+		}
+		if err := modelConfig.Timeouts.Validate(); err != nil {
 			return Config{}, fmt.Errorf("model %s: %w", modelId, err)
 		}
 
@@ -259,6 +265,16 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 				}
 				prevSet[member] = true
 
+				// groups are keyed by model ID; an alias member would leave its
+				// model in the default group without an error, and any other
+				// unknown member would stop the group router at startup
+				if _, isModel := config.Models[member]; !isModel {
+					if realName, isAlias := config.RealModelName(member); isAlias {
+						return Config{}, fmt.Errorf("model member %s in group %s is an alias of %s, use the model ID", member, groupID, realName)
+					}
+					return Config{}, fmt.Errorf("model member %s in group %s is not a defined model", member, groupID)
+				}
+
 				if existingGroup, exists := memberUsage[member]; exists {
 					return Config{}, fmt.Errorf("model member %s is used in multiple groups: %s and %s", member, existingGroup, groupID)
 				}
@@ -284,10 +300,20 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if config.Routing.Scheduler.Use != "fifo" {
 		return Config{}, fmt.Errorf("routing.scheduler.use: unknown scheduler %q (valid: fifo)", config.Routing.Scheduler.Use)
 	}
-	for modelID := range config.Routing.Scheduler.Settings.Fifo.Priority {
-		if _, found := config.RealModelName(modelID); !found {
-			return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)
+	if priority := config.Routing.Scheduler.Settings.Fifo.Priority; len(priority) > 0 {
+		// the scheduler looks up priorities by model ID, so resolve aliases
+		byID := make(map[string]int, len(priority))
+		for modelID, p := range priority {
+			realID, found := config.RealModelName(modelID)
+			if !found {
+				return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority references unknown model %q", modelID)
+			}
+			if _, dup := byID[realID]; dup {
+				return Config{}, fmt.Errorf("routing.scheduler.settings.fifo.priority lists model %q more than once (by ID or alias)", realID)
+			}
+			byID[realID] = p
 		}
+		config.Routing.Scheduler.Settings.Fifo.Priority = byID
 	}
 
 	// Clean up hooks preload
@@ -313,7 +339,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 		if strings.Contains(apikey, " ") {
 			return Config{}, fmt.Errorf("apiKeys[%d]: api key cannot contain spaces", i)
 		}
-		config.RequiredAPIKeys[i] = apikey
+	}
+	if err := validateAuth(config); err != nil {
+		return Config{}, err
 	}
 
 	if err := ValidatePeerNamespace(config); err != nil {

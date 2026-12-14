@@ -6,6 +6,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -44,6 +45,9 @@ type serveConfig struct {
 	ExtraAnnotations map[string]string
 	ServiceAccount   string // pod spec serviceAccountName ("" = namespace default)
 
+	PodSecurityContext       *corev1.PodSecurityContext
+	ContainerSecurityContext *corev1.SecurityContext
+
 	// PVC defaults, used when a --volume pvc:<name> does not exist yet.
 	PVCSize       string
 	PVCClass      string
@@ -74,13 +78,14 @@ func (c *serveConfig) renderDeployment() (*appsv1.Deployment, error) {
 	}
 
 	container := corev1.Container{
-		Name:      containerName,
-		Image:     c.Image,
-		Command:   c.Command,
-		Args:      c.Args,
-		Ports:     c.renderPorts(),
-		Env:       c.renderEnv(),
-		Resources: resources,
+		Name:            containerName,
+		Image:           c.Image,
+		Command:         c.Command,
+		Args:            c.Args,
+		Ports:           c.renderPorts(),
+		Env:             c.renderEnv(),
+		Resources:       resources,
+		SecurityContext: c.ContainerSecurityContext.DeepCopy(),
 		ReadinessProbe: &corev1.Probe{
 			ProbeHandler:        httpProbe(c.HealthPath, c.Port),
 			InitialDelaySeconds: 2,
@@ -157,6 +162,7 @@ func (c *serveConfig) renderDeployment() (*appsv1.Deployment, error) {
 				Spec: corev1.PodSpec{
 					Containers:                    []corev1.Container{container},
 					ServiceAccountName:            c.ServiceAccount,
+					SecurityContext:               c.PodSecurityContext.DeepCopy(),
 					ResourceClaims:                c.renderResourceClaims(),
 					Volumes:                       volumes,
 					NodeSelector:                  nodeSel,
@@ -303,9 +309,14 @@ func (c *serveConfig) renderVolumes() (volumes []corev1.Volume, mounts []corev1.
 				},
 			})
 		case volEmptyDir:
+			emptyDir := &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMedium(v.Medium)}
+			if v.SizeLimit != nil {
+				limit := v.SizeLimit.DeepCopy()
+				emptyDir.SizeLimit = &limit
+			}
 			volumes = append(volumes, corev1.Volume{
 				Name:         name,
-				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				VolumeSource: corev1.VolumeSource{EmptyDir: emptyDir},
 			})
 		case volHostPath:
 			volumes = append(volumes, corev1.Volume{
@@ -444,6 +455,17 @@ func deploymentSpecMatches(have *appsv1.Deployment, want *appsv1.Deployment) boo
 	if hs.ServiceAccountName != ws.ServiceAccountName {
 		return false
 	}
+	// Omitted contexts leave admission-injected settings unowned. Compare
+	// explicit contexts semantically: empty slices disappear on API round trips.
+	if ws.SecurityContext != nil {
+		haveContext := hs.SecurityContext
+		if haveContext == nil {
+			haveContext = &corev1.PodSecurityContext{}
+		}
+		if !apiequality.Semantic.DeepEqual(haveContext, ws.SecurityContext) {
+			return false
+		}
+	}
 	if !volumesEqual(hs.Volumes, ws.Volumes) {
 		return false
 	}
@@ -459,6 +481,15 @@ func deploymentSpecMatches(have *appsv1.Deployment, want *appsv1.Deployment) boo
 	}
 	if hc.Image != wc.Image {
 		return false
+	}
+	if wc.SecurityContext != nil {
+		haveContext := hc.SecurityContext
+		if haveContext == nil {
+			haveContext = &corev1.SecurityContext{}
+		}
+		if !apiequality.Semantic.DeepEqual(haveContext, wc.SecurityContext) {
+			return false
+		}
 	}
 	if !stringSlicesEqual(hc.Command, wc.Command) {
 		return false
@@ -802,16 +833,30 @@ func volumesEqual(a, b []corev1.Volume) bool {
 			return v.Name + ":unknown-source"
 		}
 	}
-	ma := make(map[string]string, len(a))
+	ma := make(map[string]corev1.Volume, len(a))
 	for _, v := range a {
-		ma[v.Name] = source(v)
+		ma[v.Name] = v
 	}
 	if len(ma) != len(b) {
 		return false
 	}
 	for _, v := range b {
-		if ma[v.Name] != source(v) {
+		have, exists := ma[v.Name]
+		if !exists || source(have) != source(v) {
 			return false
+		}
+		if v.EmptyDir != nil {
+			if have.EmptyDir.Medium != v.EmptyDir.Medium {
+				return false
+			}
+			haveLimit, wantLimit := have.EmptyDir.SizeLimit, v.EmptyDir.SizeLimit
+			if haveLimit == nil || wantLimit == nil {
+				if haveLimit != wantLimit {
+					return false
+				}
+			} else if !haveLimit.Equal(*wantLimit) {
+				return false
+			}
 		}
 	}
 	return true

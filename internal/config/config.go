@@ -268,11 +268,17 @@ type Config struct {
 	// present aliases to /v1/models OpenAI API listing
 	IncludeAliasesInList bool `yaml:"includeAliasesInList"`
 
-	// support API keys, see issue #433, #50, #251
+	// support API keys, see issue #433, #50, #251. Read the effective auth
+	// chain with EffectiveAuth rather than this field.
 	RequiredAPIKeys []string `yaml:"apiKeys"`
 
-	// auth selects how the web UI is authenticated; other paths always use apiKeys
-	Auth AuthConfig `yaml:"auth"`
+	// Auth is the ordered chain of auth hooks; nil when not configured. It
+	// cannot be combined with RequiredAPIKeys. See EffectiveAuth.
+	Auth []AuthHook `yaml:"auth"`
+
+	// UIAuth is the auth chain for requests on the -listen-ui listener; nil
+	// when not configured. See EffectiveUIAuth.
+	UIAuth []AuthHook `yaml:"uiAuth"`
 
 	// support remote peers, see issue #433, #296
 	Peers PeerDictionaryConfig `yaml:"peers"`
@@ -287,6 +293,10 @@ type Config struct {
 	// It is runtime state, not user configuration, so it must never appear in
 	// rendered configuration output.
 	tailcatEnabled bool
+
+	// uiListenerEnabled records whether this process started a -listen-ui
+	// listener. Like tailcatEnabled, it is runtime state.
+	uiListenerEnabled bool
 }
 
 // SetTailcatEnabled records whether this process has a Tailcat listener.
@@ -298,6 +308,17 @@ func (c *Config) SetTailcatEnabled(enabled bool) {
 // TailcatEnabled reports whether this process has a Tailcat listener.
 func (c Config) TailcatEnabled() bool {
 	return c.tailcatEnabled
+}
+
+// SetUIListenerEnabled records whether this process has a -listen-ui
+// listener. main owns this startup-only setting.
+func (c *Config) SetUIListenerEnabled(enabled bool) {
+	c.uiListenerEnabled = enabled
+}
+
+// UIListenerEnabled reports whether this process has a -listen-ui listener.
+func (c Config) UIListenerEnabled() bool {
+	return c.uiListenerEnabled
 }
 
 // MaxRequestBodyBytes returns MaxRequestBodyMB in bytes. Configs not built by

@@ -69,7 +69,6 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
   - `/health` - just returns "OK"
   - `/metrics` - system and GPU metrics for prometheus
 - ✅ API Key support - define keys to restrict access to API endpoints
-  - `auth.ui: none` hands web UI login to a reverse proxy (Authelia, oauth2-proxy) while every other path keeps requiring a key, see [API keys and access control](docs/kb/guides/api-integration/api-keys-and-auth.md)
 - ✅ Customization
   - Switch model ID routing at runtime with profiles
   - Run concurrent models with a custom DSL swap matrix ([#643](https://github.com/mostlygeek/llama-swap/issues/643))
@@ -80,25 +79,19 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
 
 ### Web UI
 
-llama-swap includes a real time web interface with a playground for testing out all sorts of local models:
+One binary and one config file give you a web interface at `/ui/`. Swap compatible inference servers on demand, try models in Playground, inspect request metrics and captures, and route requests with profiles, selectors, and peers.
 
-<img width="1094" height="667" alt="image" src="https://github.com/user-attachments/assets/a79b3cea-5ee1-45f1-8db9-5f5331690e64" />
+<details open>
+<summary>2 minute animated UI tour</summary>
 
-View detailed token metrics:
+<a href="#installation">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/ui-tour-still.svg">
+    <img src="docs/assets/ui-tour.svg" alt="llama-swap in 2 minutes: easy to deploy, works with any local AI server, metrics and captures, Playground, and install">
+  </picture>
+</a>
 
-<img width="1090" height="672" alt="image" src="https://github.com/user-attachments/assets/145f4ece-af2f-4a45-a3c1-45ae5d3c7e7f" />
-
-Inspect request and responses:
-
-<img width="1078" height="668" alt="image" src="https://github.com/user-attachments/assets/947cda4f-9aa1-4fa5-a550-5c469968c1d9" />
-
-Manually load and unload models:
-
-<img width="1088" height="659" alt="image" src="https://github.com/user-attachments/assets/b6b850f3-c5b0-4c14-ba90-be2de25b51c7" />
-
-Real time log streaming:
-
-<img width="1087" height="668" alt="image" src="https://github.com/user-attachments/assets/9bb0c362-862c-4e68-820c-4c977fc9de4e" />
+</details>
 
 ## Installation
 
@@ -155,6 +148,7 @@ Kubernetes manifest. Each one maps to a llama-swap flag:
 | `LLAMA_SWAP_TLS_CERT_FILE` | `-tls-cert-file` | — |
 | `LLAMA_SWAP_TLS_KEY_FILE` | `-tls-key-file` | — |
 | `LLAMA_SWAP_LISTEN_TAILCAT` | `-listen-tailcat` | — |
+| `LLAMA_SWAP_LISTEN_UI` | `-listen-ui` | — |
 | `LLAMA_SWAP_WATCH_CONFIG` | `-watch-config` | `true` |
 
 ```shell
@@ -364,32 +358,21 @@ If you deploy llama-swap behind nginx, disable response buffering for streaming 
 
 Recommended nginx configuration snippets:
 
-The web UI sends its requests under `/ui/`, for example `/ui/api/events` and `/ui/v1/chat/completions`. API clients use the paths without `/ui/`. The first two blocks are for API clients. The `/ui/` block covers the web UI, its event streams and its Playground chat.
-
 ```nginx
-# SSE for events and logs from API clients (also covers /api/events/logs)
+# SSE for UI events and logs (also covers /api/events/logs)
 location /api/events {
     proxy_pass http://your-llama-swap-backend;
     proxy_buffering off;
     proxy_cache off;
 }
 
-# Streaming chat completions (stream=true) from API clients
+# Streaming chat completions (stream=true)
 location /v1/chat/completions {
     proxy_pass http://your-llama-swap-backend;
     proxy_buffering off;
     proxy_cache off;
 }
-
-# The web UI, including /ui/api/events and /ui/v1/chat/completions
-location /ui/ {
-    proxy_pass http://your-llama-swap-backend;
-    proxy_buffering off;
-    proxy_cache off;
-}
 ```
-
-nginx serves each request from one `location` block. If a login at the proxy guards the web UI (`auth.ui: none`), put the login directives in the `/ui/` block. Do not add a separate block or a regex block that matches paths under `/ui/`: that block wins over `/ui/`, and its requests skip the login.
 
 As a safeguard, llama-swap also sets `X-Accel-Buffering: no` on SSE responses. However, explicitly disabling `proxy_buffering` at your reverse proxy is still recommended for reliable streaming behavior.
 

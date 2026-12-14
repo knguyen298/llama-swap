@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { ActivityLogEntry, InflightRequestEntry, ReqRespCapture } from "../lib/types";
-  import { cancelInflightRequest, getCapture, uiConfig } from "../stores/api";
+  import { cancelInflightRequest, deleteCapture, getCapture, uiConfig } from "../stores/api";
   import { persistentStore } from "../stores/persistent";
   import { flip } from "svelte/animate";
   import { tick } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import CaptureDialog from "./CaptureDialog.svelte";
   import {
     type ColumnDef,
@@ -50,6 +51,7 @@
   import { elementToPngBlob } from "../lib/tableImage";
   import { formatDuration, formatSpeed, formatRelativeTime } from "../lib/format";
   import { formatBytes, liveElapsedMs, requestHeader, sessionID } from "../lib/inflight";
+  import { mergeColumnVisibility } from "../lib/columnPrefs";
 
   interface Props {
     metrics: ActivityLogEntry[];
@@ -129,6 +131,10 @@
       { id: "drafted", label: "Drafted", defaultVisible: false },
       { id: "draft_acc_per_round", label: "Accepted/Round", defaultVisible: false },
       { id: "draft_per_round", label: "Drafted/Round", defaultVisible: false },
+      { id: "queue_ms", label: "Queue", defaultVisible: false },
+      { id: "cache_restore_ms", label: "KV restore", defaultVisible: false },
+      { id: "prompt_ms", label: "Prefill time", defaultVisible: false },
+      { id: "decode_ms", label: "Decode time", defaultVisible: false },
       { id: "prompt_speed", label: "Prefill", defaultVisible: true },
       { id: "gen_speed", label: "Decode", defaultVisible: true },
       { id: "duration", label: "Duration", defaultVisible: true },
@@ -157,8 +163,10 @@
   );
 
   // svelte-ignore state_referenced_locally
+  // Merge over the defaults: keys missing from older saved settings must
+  // keep their intended default, not fall through to TanStack's visible.
   let columnVisibility = $state<VisibilityState>(
-    Object.keys($storedVisibility).length > 0 ? $storedVisibility : defaultVisibility
+    mergeColumnVisibility(defaultVisibility, $storedVisibility)
   );
 
   // svelte-ignore state_referenced_locally
@@ -224,9 +232,7 @@
   );
   // svelte-ignore state_referenced_locally
   let inflightColumnVisibility = $state<VisibilityState>(
-    Object.keys($storedInflightVisibility).length > 0
-      ? $storedInflightVisibility
-      : inflightDefaultVisibility
+    mergeColumnVisibility(inflightDefaultVisibility, $storedInflightVisibility)
   );
   // svelte-ignore state_referenced_locally
   const storedInflightColumnOrder = persistentStore<string[]>(
@@ -308,11 +314,30 @@
     loadingCaptureId = entry.id;
     const capture = await getCapture(entry.capture_id);
     loadingCaptureId = null;
+    if (!capture) {
+      // Pruned, or deleted from another tab since this row was fetched.
+      deletedCaptureIds.add(entry.capture_id);
+      return;
+    }
     // The dialog's Summary tab reads the activity record; keep the row that was
     // clicked rather than re-looking it up, since rows refresh underneath.
     selectedActivity = entry;
     selectedCapture = capture;
     dialogOpen = true;
+  }
+
+  // Rows come from the parent and refresh on their own schedule, so hide a
+  // deleted capture's View button here until the next refresh drops it.
+  const deletedCaptureIds = new SvelteSet<string>();
+
+  async function deleteSelectedCapture() {
+    const id = selectedActivity?.capture_id;
+    if (!id) return;
+    await deleteCapture(id);
+    deletedCaptureIds.add(id);
+    // The user may have closed this dialog and opened another capture while
+    // the delete was in flight.
+    if (selectedActivity?.capture_id === id) closeDialog();
   }
 
   function closeDialog() {
@@ -497,6 +522,58 @@
           formatPerRound(row.original.tokens.draft_tokens, row.original.tokens.draft_rounds),
       },
       {
+        id: "queue_ms",
+        accessorKey: "tokens.queue_ms",
+        header: () =>
+          renderComponent(HeaderLabel, {
+            label: "Queue",
+            tooltip: "time the request waited in the server queue before processing (only gufo reports this)",
+          }),
+        cell: ({ row }) =>
+          row.original.tokens.queue_ms < 0
+            ? "-"
+            : formatDuration(row.original.tokens.queue_ms, { subSecondMs: true }),
+      },
+      {
+        id: "cache_restore_ms",
+        accessorKey: "tokens.cache_restore_ms",
+        header: () =>
+          renderComponent(HeaderLabel, {
+            label: "KV restore",
+            tooltip: "KV-cache state restored before prefill (only gufo reports this)",
+          }),
+        cell: ({ row }) =>
+          row.original.tokens.cache_restore_ms < 0
+            ? "-"
+            : formatDuration(row.original.tokens.cache_restore_ms, { subSecondMs: true }),
+      },
+      {
+        id: "prompt_ms",
+        accessorKey: "tokens.prompt_ms",
+        header: () =>
+          renderComponent(HeaderLabel, {
+            label: "Prefill time",
+            tooltip: "server-reported prefill duration (only servers that report phase timings fill this)",
+          }),
+        cell: ({ row }) =>
+          row.original.tokens.prompt_ms < 0
+            ? "-"
+            : formatDuration(row.original.tokens.prompt_ms),
+      },
+      {
+        id: "decode_ms",
+        accessorKey: "tokens.decode_ms",
+        header: () =>
+          renderComponent(HeaderLabel, {
+            label: "Decode time",
+            tooltip: "server-reported decode duration (only servers that report phase timings fill this)",
+          }),
+        cell: ({ row }) =>
+          row.original.tokens.decode_ms < 0
+            ? "-"
+            : formatDuration(row.original.tokens.decode_ms),
+      },
+      {
         id: "prompt_speed",
         accessorFn: (row) => row.tokens.prompt_per_second,
         header: "Prefill",
@@ -520,7 +597,9 @@
         enableSorting: false,
         cell: ({ row }) =>
           renderComponent(ViewCaptureButton, {
-            hasCapture: row.original.has_capture,
+            hasCapture:
+              row.original.has_capture &&
+              !deletedCaptureIds.has(row.original.capture_id ?? ""),
             loading: loadingCaptureId === row.original.id,
             onclick: () => viewCapture(row.original),
           }),
@@ -1085,6 +1164,7 @@
   activity={selectedActivity}
   open={dialogOpen}
   onclose={closeDialog}
+  ondelete={deleteSelectedCapture}
 />
 
 <ExportDialog

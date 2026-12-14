@@ -3,7 +3,9 @@
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
+  import { Trash2 } from "@lucide/svelte";
   import { copyText } from "../lib/clipboard";
+  import { parseSSEChat, type SSEChat } from "../lib/captureSse";
   import {
     formatAbsoluteTime,
     formatDuration,
@@ -18,9 +20,32 @@
     activity?: ActivityLogEntry | null;
     open: boolean;
     onclose: () => void;
+    /** Deletes the capture; the dialog shows its error if it throws. */
+    ondelete?: () => Promise<void>;
   }
 
-  let { capture, activity = null, open, onclose }: Props = $props();
+  let { capture, activity = null, open, onclose, ondelete }: Props = $props();
+
+  let confirmingDelete = $state(false);
+  let deleting = $state(false);
+  let deleteError = $state("");
+
+  async function confirmDelete() {
+    if (!ondelete) return;
+    const target = capture;
+    deleting = true;
+    deleteError = "";
+    try {
+      await ondelete();
+    } catch (e) {
+      if (capture === target) deleteError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (capture === target) {
+        deleting = false;
+        confirmingDelete = false;
+      }
+    }
+  }
 
   // The clipboard fallback used on plain http has to live inside the dialog;
   // see copyText.
@@ -39,6 +64,9 @@
   $effect(() => {
     if (capture) {
       dialogTab = "summary";
+      confirmingDelete = false;
+      deleting = false;
+      deleteError = "";
       const reqCt = getContentType(capture.req_headers);
       const respCt = getContentType(capture.resp_headers);
       reqBodyTab = reqCt.includes("json") ? "pretty" : "raw";
@@ -103,31 +131,6 @@
     if (body.endsWith("==")) padding = 2;
     else if (body.endsWith("=")) padding = 1;
     return Math.max(0, Math.floor((body.length * 3) / 4) - padding);
-  }
-
-  interface SSEChat {
-    reasoning: string;
-    content: string;
-  }
-
-  function parseSSEChat(text: string): SSEChat {
-    const result: SSEChat = { reasoning: "", content: "" };
-    for (const line of text.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.startsWith("data: ")) continue;
-      const data = trimmed.slice(6);
-      if (data === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(data);
-        const delta = parsed.choices?.[0]?.delta;
-        if (delta?.content) result.content += delta.content;
-        if (delta?.reasoning_content) result.reasoning += delta.reasoning_content;
-        if (delta?.reasoning) result.reasoning += delta.reasoning;
-      } catch {
-        // skip unparseable lines
-      }
-    }
-    return result;
   }
 
   async function copyToClipboard(text: string, type: "req" | "resp") {
@@ -286,10 +289,33 @@
       {/snippet}
 
       <Dialog.Header class="border-b border-border px-4 py-3">
-        <Dialog.Title class="text-lg font-bold">
-          Capture #{capture.id}{#if capture.req_path}
-            <span class="font-mono text-base font-normal text-muted-foreground">{capture.req_path}</span>{/if}
-        </Dialog.Title>
+        <div class="flex flex-wrap items-center gap-2 pr-8">
+          <Dialog.Title class="text-lg font-bold">
+            Capture #{capture.id}{#if capture.req_path}
+              <span class="font-mono text-base font-normal text-muted-foreground">{capture.req_path}</span>{/if}
+          </Dialog.Title>
+          {#if ondelete}
+            <div class="ml-auto flex items-center gap-2">
+              {#if deleteError}
+                <span class="text-sm text-destructive">{deleteError}</span>
+              {/if}
+              {#if confirmingDelete}
+                <span class="text-sm text-muted-foreground">Delete this capture?</span>
+                <Button variant="destructive" size="sm" onclick={confirmDelete} disabled={deleting}>
+                  {deleting ? "Deleting..." : "Delete"}
+                </Button>
+                <Button variant="outline" size="sm" onclick={() => (confirmingDelete = false)} disabled={deleting}>
+                  Cancel
+                </Button>
+              {:else}
+                <Button variant="outline" size="sm" onclick={() => (confirmingDelete = true)}>
+                  <Trash2 />
+                  Delete
+                </Button>
+              {/if}
+            </div>
+          {/if}
+        </div>
       </Dialog.Header>
 
       <Tabs.Root

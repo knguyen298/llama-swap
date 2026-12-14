@@ -15,7 +15,7 @@
 
 - When a change adds, removes, or changes the meaning of a configuration
   option, add or update a knowledge base guide under `docs/kb/guides/` for
-  it, not just `docs/config.example.yaml` and `config-schema.json`.
+  it, not just `docs/config.example.yaml` and `docs/config-schema.json`.
 - Prefer extending an existing guide covering the same topic over creating a
   new file for a single setting.
 - Follow the frontmatter contract and writing guidelines in `docs/kb/README.md`
@@ -26,19 +26,24 @@
 
 ### Generated copies in docs/
 
-- `docs/config-schema.json` and `docs/docs-agent-prompt.md` are copies of
-  `config-schema.json` and the prompt in `ui/src/lib/prompts/docsAgent.ts`,
-  embedded by the `docs` package for llama-swap and the public `docbot`
-  package. After changing either original run `go generate ./docs`;
-  `TestDocs_GeneratedFilesAreCurrent` fails until you do.
+- `docs/docs-agent-prompt.md` is a copy of the prompt in
+  `ui/src/lib/prompts/docsAgent.ts`, embedded by the `docs` package for
+  llama-swap and the public `docbot` package. After changing the original run
+  `go generate ./docs`; `TestDocs_GeneratedFilesAreCurrent` fails until you
+  do. `docs/config-schema.json` is the canonical schema: edit it in place, and
+  update the `$schema` URLs in `docs/config.example.yaml` and the KB guides if
+  it moves again.
 
 ### Development Rules
 
 - Treat comments like code: their value outweighs their maintenance cost. Avoid comments that describe the code around them.
 - Read `docs/development/upstream-compat.md` before adding or changing support
   for an inference server (detection, capabilities, usage extraction)
+- Read `docs/development/auth-system.md` before changing request auth or
+  adding an auth hook (`internal/auth`, the `auth` config key)
 - Read `docs/development/performance-monitor.md` before adding or changing a
   monitor in `internal/perf/monitor`
 - Read `cmd/AGENTS.md` before adding, changing or documenting a program under `cmd/` (or any
   standalone tool).
 - Read `docs/development/commit-rules.md` before making a git commit.
+- When the user asks for a dev server, follow the instructions in `docs/development/dev-server.md` 
