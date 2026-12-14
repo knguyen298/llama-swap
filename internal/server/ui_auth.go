@@ -282,22 +282,6 @@ func uiSessionStreamContext(r *http.Request) (context.Context, context.CancelFun
 	return context.WithCancel(r.Context())
 }
 
-func sameOriginUIRequest(r *http.Request) bool {
-	switch r.Header.Get("Sec-Fetch-Site") {
-	case "same-origin", "none":
-		return true
-	case "":
-		source := r.Header.Get("Origin")
-		if source == "" {
-			source = r.Referer()
-		}
-		u, err := url.Parse(source)
-		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
-	default:
-		return false
-	}
-}
-
 // handler serves the session endpoint:
 //   - GET probes the browser session, and renews it when the probe carries
 //     uiSessionRenewHeader;
@@ -334,7 +318,7 @@ func (s *uiSessions) handler(authMW chain.Middleware) http.Handler {
 func limitUISignIn(allow func(peer string) bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, source := swaputil.ExtractAPIKeyWithSource(r)
-		if !sameOriginUIRequest(r) || source != swaputil.KeySourceBearer {
+		if !swaputil.SameOriginUIRequest(r) || source != swaputil.KeySourceBearer {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -365,7 +349,7 @@ func (s *uiSessions) issue(w http.ResponseWriter, r *http.Request) {
 // never extends a session past maxLifetime.
 func (s *uiSessions) probe(w http.ResponseWriter, r *http.Request, renew bool) {
 	c, err := r.Cookie(uiSessionCookie)
-	if err != nil || !sameOriginUIRequest(r) {
+	if err != nil || !swaputil.SameOriginUIRequest(r) {
 		return
 	}
 	sess, ok := s.open(c.Value)
@@ -389,7 +373,7 @@ func (s *uiSessions) probe(w http.ResponseWriter, r *http.Request, renew bool) {
 // signOut ends the browser's session by expiring its cookie. Only this
 // instance's own pages may ask, so another site cannot sign a visitor out.
 func (s *uiSessions) signOut(w http.ResponseWriter, r *http.Request) {
-	if !sameOriginUIRequest(r) {
+	if !swaputil.SameOriginUIRequest(r) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -425,7 +409,7 @@ func (s *uiSessions) authRequests(r *http.Request) (request, credentials *http.R
 	}
 
 	if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" ||
-		!sameOriginUIRequest(r) {
+		!swaputil.SameOriginUIRequest(r) {
 		return clean, clean
 	}
 	sess, ok := s.open(session.Value)
