@@ -1,8 +1,8 @@
 ---
 title: API keys, access control, and keeping secrets out of your config
-summary: Require API keys with apiKeys or an auth hook chain, limit keys with authFile grants, let keyless requests in with anonymous, store keys as hashes, add grants by source IP, key name or Tailcat node.
+summary: Require API keys with apiKeys or an auth hook chain, limit keys with authFile grants, let keyless requests in with anonymous, let a login proxy sign in web UI users with uiAuth, add grants by request.
 category: guides
-tags: [security, api-keys, auth, authfile, anonymous, grants, roles, grant-hooks, source-ip, tailcat, lan, no-capture, skip-capture, secrets, env, rate-limit, users, permissions, access-control, hash, sha256]
+tags: [security, api-keys, auth, authfile, anonymous, grants, roles, grant-hooks, source-ip, tailcat, lan, no-capture, skip-capture, secrets, env, rate-limit, users, permissions, access-control, hash, sha256, uiauth, web-ui, reverse-proxy, authelia, traefik, login]
 config_keys: [apiKeys, auth, grants, macros, peers.*.apiKey, peers.*.enablePassthroughAuth, models.*.env, models.*.disablePassthroughAuth, ui.session, ui.session.ttl, ui.session.maxLifetime, ui.session.secret]
 updated: 2026-12-18
 ---
@@ -112,6 +112,9 @@ The hooks:
   header, with only `settings.grants` (none if left out). A request that
   sends either header, even empty or with a wrong key, is not anonymous: it
   gets a 401 if no other hook accepts it.
+- `uiAuth`: turns off the web UI sign-in, for a reverse proxy that logs
+  users in. API requests still need a key. See
+  [the uiAuth hook](#letting-a-reverse-proxy-log-in-web-ui-users-the-uiauth-hook).
 
 To let requests without a key use one model while keys keep their own access:
 
@@ -404,6 +407,99 @@ non-GET request from a browser without fetch metadata.
 Bearer and `x-api-key` credentials are not affected, nor are non-browser
 clients. If a browser app on another origin gets that 403, have it send
 `Authorization: Bearer <key>` instead of relying on the browser's Basic login.
+
+## Letting a reverse proxy log in web UI users: the uiAuth hook
+
+If a proxy such as Authelia, oauth2-proxy or Cloudflare Access already logs
+people in, the `uiAuth` hook makes that login the only one for the web UI.
+API clients keep using keys:
+
+```yaml
+auth:
+  - use: uiAuth
+    settings:
+      mode: none            # required; the only mode
+      upstreamApps: false   # optional; true also opens the upstream app pages
+      models: ["**"]        # optional; models that the web UI may use
+  - use: apiKeys
+    settings:
+      keys: ["${env.LLAMA_SWAP_KEY}"]
+```
+
+What changes with the hook:
+
+- The web UI shows no sign-in form. Every request from the UI's own page
+  gets the `operator` grant: every UI page, unloads and logs.
+- The Playground, the Help page and the Load button get a one-use token
+  from `POST /api/ui/token` for each model request. A token works once,
+  expires after 120 seconds and can use the models in `models`.
+- A request without a key that does not come from the UI's own page gets a
+  `401`. A request without a key to a model route gets a `403`.
+- API keys work as before. A wrong key still gets a `401`.
+- The key sign-in is off: `POST /api/ui/session` answers `404`, and an old
+  session cookie is ignored.
+- No cookie reaches a model server, a peer or an upstream app.
+- `upstreamApps: true` opens `/upstream/<model>/`, `/comfyui/` and
+  `/audiocpp/` to the web UI. These pages then get model access without a
+  token. Upstream apps that need their own cookies do not work.
+
+The list can hold one `uiAuth` hook, anywhere before `allow`.
+
+### Proxy setup
+
+llama-swap cannot check these rules. You must make sure that:
+
+- Only the login proxy can reach llama-swap, on every published port.
+- A proxy rule that skips the login covers only model paths, such as
+  `/v1/` and `/sdapi/`, or requires a key. A rule that skips the login for
+  `/api/` gives `operator` to anyone. With `upstreamApps: true`, it must
+  not cover `/upstream/`, `/comfyui/` or `/audiocpp/` either.
+- The proxy passes `Authorization` and `X-API-Key` from the browser
+  unchanged and adds no `Authorization` header of its own.
+- The proxy passes the original `Host` header (Traefik's default
+  `passHostHeader: true`).
+
+A Traefik v3 example, where API keys start with `sk-` and `authelia` is
+your `forwardAuth` middleware:
+
+```yaml
+http:
+  routers:
+    llama-swap-api:     # API clients: no login, llama-swap checks the key
+      rule: "Host(`llm.example.com`) && PathPrefix(`/v1/`) && HeaderRegexp(`Authorization`, `^Bearer sk-`)"
+      priority: 100
+      service: llama-swap
+    llama-swap-ui:      # everything else: login first
+      rule: "Host(`llm.example.com`)"
+      priority: 99
+      middlewares: [authelia]
+      service: llama-swap
+  services:
+    llama-swap:
+      loadBalancer:
+        servers: [{url: "http://llama-swap:8080"}]
+```
+
+### What goes wrong
+
+- **llama-swap is reachable without the proxy.** Anyone who can reach it
+  can fake the browser headers and get `operator`, then make tokens.
+- **A proxy that logs users in with HTTP Basic, or adds a Bearer header.**
+  The web UI's requests then carry a key, and the hook leaves them to the
+  key hooks, which refuse them. Use a cookie-based login.
+- **The proxy changes `Host`.** Browsers without fetch metadata then fail
+  the same-origin test, and the web UI gets `401`.
+- **`uiAuth` with `tailcat.admin: true`** fails to load. Tailcat clients do
+  not pass through the login proxy.
+- **The old top-level `uiAuth:` key** fails to load. Move it into `auth` as
+  a hook, as above.
+- **An upstream app link returns `403`.** Set `upstreamApps: true`.
+- With `-config-dir`, two files that each add a `uiAuth` hook fail with
+  `only one uiAuth hook is allowed`.
+
+Each new token is logged at info level with its name, such as
+`ui-token-41`. The in-flight list shows the same name as `auth_subject` on
+the request that the token opened.
 
 ## Keep the keys out of the file
 

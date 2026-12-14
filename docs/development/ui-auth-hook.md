@@ -1,7 +1,8 @@
 # Design: the uiAuth hook
 
-Status: planned, not built. This design replaces the `-listen-ui` flag and
-the top-level `uiAuth` key on the fork's `feat/ui-auth` branch.
+Status: built on the fork's `feat/ui-auth` branch. It replaced the
+`-listen-ui` flag and the top-level `uiAuth` key. `auth-system.md` maps the
+code.
 
 ## Summary
 
@@ -191,9 +192,10 @@ auth:
   on llama-swap's origin, so they also get `operator`.
 - `models` lists the model patterns for tokens and the upstream app pages.
   It uses the same pattern rules as the `model` grant. The default `**`
-  includes peer models. `Validate()` refuses an empty entry. The hook
-  constructor parses each pattern with `internal/auth/grant`, because
-  `config` imports nothing from `auth`.
+  includes peer models. `Validate()` refuses an empty entry, and an empty
+  list (`models: []`), which could read as "no models" or "every model".
+  The hook constructor parses each pattern with `internal/auth/grant`,
+  because `config` imports nothing from `auth`.
 - The list can hold at most one `uiAuth` hook, in any position before
   `allow`. With `-config-dir`, the files join in name order, and the rule
   applies to the joined list.
@@ -246,12 +248,12 @@ client can set it, and links to the upstream app pages cannot send it.
 
 ### Same-origin test
 
-`sameOriginUIRequest` moves from `internal/server` to `internal/swaputil` as
+`sameOriginUIRequest` moved from `internal/server` to `internal/swaputil` as
 `SameOriginUIRequest`, because the hook in `internal/auth` cannot import
 `internal/server`. The session cookie code uses it from there.
-`isCrossSiteRequest` stays for the Basic check, because it has other rules.
-It accepts a request with no browser headers. The hook needs the stricter
-test, which refuses such a request.
+`isCrossSiteBasicAuth` keeps its own test for the Basic check, because it
+has other rules. It accepts a request with no browser headers. The hook
+needs the stricter test, which refuses such a request.
 
 If the browser sends no `Sec-Fetch-Site`, for example on a plain-HTTP
 origin, the test reads `Host`. The proxy must pass the original `Host`
@@ -274,13 +276,16 @@ A token lets one Playground or Help request pass the inference check.
    is not `CredentialUI`. An API key with only `operator` therefore cannot
    make tokens to get inference.
 3. The route parses the path with `url.ParseRequestURI`. It finds the
-   route with `mux.Handler` and the route's grant in `s.routeAccess`, both on
-   the parsed URL. It accepts a path with the `inference` grant. It also
+   route with `mux.Handler` and the route's grant in the route table, both
+   on the parsed URL. It accepts a path with the `inference` grant. It also
    accepts `GET /upstream/<model>/` (the Load button). For that path,
    `swaputil.FindModelInPath` finds the model in the decoded path, and the
    rest of the path must be `/`.
-   - A malformed body or path gets a 400.
-   - A path that the route does not accept gets a 403.
+   - A malformed body gets a 400. So does a path that is not a rooted path,
+     or that has a query string, a scheme or a host.
+   - A path that the route does not accept gets a 403. This includes a path
+     that is not clean, such as `/v1/../v1/models`: for it, `mux.Handler`
+     returns the pattern of the path that it redirects to.
 4. The server makes 32 random bytes and returns them base64url-encoded:
    `{"token": "...", "expiresIn": 120}`.
 5. For `GET /v1/realtime`, the route also sets the token as the cookie
@@ -337,7 +342,9 @@ A token is bound to one method and one path:
 
 Each token gets a counter name, such as `ui-token-41`. The token route logs
 each new token at info level with its name, method, path and client
-address. The hook sets the name as the identity's subject. Upstream writes the subject only to the auth debug
+address, for example
+`ui token ui-token-41 made for POST /v1/chat/completions from 192.0.2.7`.
+The address is the one the access log shows. The hook sets the name as the identity's subject. Upstream writes the subject only to the auth debug
 log. So `inflightTracker.Add` copies the subject into the entry's
 `Metadata` as `auth_subject`, but only for `CredentialUIToken`. Each
 in-flight request then shows which token opened it. Other hooks keep their
@@ -362,9 +369,9 @@ three ways:
 2. `POST /api/ui/session` answers 404, because the key sign-in is off.
 3. `uiSessionAuthRequests` removes the whole `Cookie` header from the copy
    that the handler sees. The hooks still see the token cookie on their
-   copy. Today, without a session cookie, the function returns one request for
-   both copies. With the hook, it must make two copies for
-   every request that has a `Cookie` header. No second removal step is
+   copy. Without the hook, a request without a session cookie keeps one
+   request for both copies. With the hook, the function makes two copies
+   for every request that has a `Cookie` header. No second removal step is
    added. The proxy's login cookie then never reaches a model server, a peer
    or an upstream app.
 
@@ -416,7 +423,8 @@ No call site changes.
    `FormData` today.
 
 The token logic sits in one exported function, `mintUIToken(method, path)`.
-`apiFetch` and the realtime page both call it.
+`apiFetch` and the realtime page both call it. It returns the token, or the
+token route's response when that fails.
 
 The prefix list covers every model route that the UI calls: chat, messages,
 responses, rerank, speech, voices, transcription, image generation,
@@ -433,7 +441,8 @@ request.
 Script in a page cannot read the status of a failed WebSocket handshake. So
 if the socket closes before its `open` event, the page mints a new token and
 connects once more. If that also fails, the page shows the error, as it
-does today.
+did before. This logic is `openRealtimeSocket` in
+`ui/src/lib/realtimeSocket.ts`, so a unit test can reach it.
 
 Browsers always send `Origin` on a WebSocket handshake. `SameOriginUIRequest`
 reads `Sec-Fetch-Site` first, and `Origin` without it. The test therefore
@@ -586,9 +595,11 @@ decision:
 
 ## Removed from the fork
 
-- The `-listen-ui` flag, `listen_ui.go` and `internal/server/listen_ui.go`.
-- The top-level `uiAuth` key, `EffectiveUIAuth()`, `uiAuthHooks`, and the
-  `uiAuth` `$ref` in `docs/config-schema.json`.
+- The `-listen-ui` flag, `listen_ui.go` and `internal/server/listen_ui.go`,
+  and the `LLAMA_SWAP_LISTEN_UI` docker variable.
+- The top-level `uiAuth` key, `EffectiveUIAuth()`, `uiAuthHooks`,
+  `auth.NewHooksFor`, and the `uiAuth` `$ref` in
+  `docs/config-schema.json`.
 - `ServeUIHTTP`, the UI context mark, `refuseCrossOriginWebSocket`, and the
   main-port 404 for `/ui/`. The same-origin test on the token cookie covers
   cross-origin WebSockets.
@@ -637,8 +648,9 @@ auth:
 - Constructor and `Validate` errors: an unknown mode, an empty or bad
   pattern.
 
-`internal/config`: `settings` decode and errors, two `uiAuth` hooks refused,
-the old top-level `uiAuth` key refused, schema cases in
+`internal/config`: `settings` decode and errors, two `uiAuth` hooks refused
+(also across `-config-dir` files), `uiAuth` with `tailcat.admin: true`
+refused, the old top-level `uiAuth` key refused, schema cases in
 `TestConfig_SchemaChecksAuthHooks`.
 
 `internal/server`:
@@ -655,15 +667,17 @@ the old top-level `uiAuth` key refused, schema cases in
 - A stale `llama-swap-ui-session` cookie with a valid key does not change
   the result of a keyless same-origin request.
 - `POST /api/ui/session` returns 404 with the hook.
-- Configuration load refuses `uiAuth` with `tailcat.admin: true`. A keyless
-  same-origin request to a model route on a Tailcat listener without
-  `admin` gets a 403.
+- A keyless same-origin request to a model route on a Tailcat listener
+  without `admin` gets a 403. (The `tailcat.admin` refusal is tested in
+  `internal/config`.)
 - The in-flight entry of a token request has `auth_subject`. The entry of a
   key request has none.
 - `TestServer_RouteAccess` lists `POST /api/ui/token`.
 - A Load token for a model ID with a space opens `/upstream/<model>/`.
 - The token route logs each new token with its name and client address.
 - Without the hook, every existing auth test passes with no change.
+  `TestServer_RouteAccess` builds its server with a `uiAuth` hook, so that
+  the token route is in the table.
 
 UI:
 
@@ -703,7 +717,10 @@ request sends.
 | `POST /v1/chat/completions` | a token older than 120 seconds | 401 |
 
 Then remove the hook from the configuration and run the same requests. Each
-request without a key gets a 401, and the token route returns 404.
+request without a key gets a 401, and the token route returns 404. The one
+exception is the keyless `POST /api/ui/session`: upstream's sign-in check
+refuses a sign-in without a Bearer key with a 403 before the hook chain
+runs.
 
 ### Manual tests in a browser
 
