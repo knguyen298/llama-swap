@@ -484,7 +484,8 @@ func (s *Server) routes() {
 	modelChain := chain.New(modelMWs...)
 
 	mux := http.NewServeMux()
-	rt := newRouteTable(mux, CreateAuthMiddleware(s.authHooks, s.logs.ProxyLogs), s.logs.ProxyLogs)
+	uiTokens := auth.UITokens(s.authHooks)
+	rt := newRouteTable(mux, runAuthChain(s.authHooks, uiTokens == nil, s.logs.ProxyLogs), s.logs.ProxyLogs)
 	dispatch := http.HandlerFunc(s.localPeerHandler)
 
 	for _, path := range modelPostJSONRoutes {
@@ -521,7 +522,13 @@ func (s *Server) routes() {
 		redirectRelative(w, "ui/", http.StatusPermanentRedirect)
 	})
 	rt.publicFunc("GET /ui/", s.handleUI)
-	rt.handleGuarded(uiSessionPath, grant.Operator, newUISessionHandler)
+	rt.handleGuarded(uiSessionPath, grant.Operator, func(guard chain.Middleware) http.Handler {
+		return newUISessionHandler(guard, uiTokens)
+	})
+	// Like /api/mcp, the token route exists only when its feature is on.
+	if uiTokens != nil {
+		rt.handleFunc("POST "+uiTokenPath, grant.Operator, s.newUITokenHandler(uiTokens, mux, rt.access))
+	}
 	rt.publicFunc("GET /favicon.ico", s.handleFavicon)
 
 	rt.handleFunc("GET /logs", grant.Operator, s.handleLogs)

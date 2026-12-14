@@ -23,9 +23,17 @@ import (
 // check below still applies: the browser may have attached that credential
 // to a request another site started.
 func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middleware {
+	return runAuthChain(hooks, true, logger)
+}
+
+// runAuthChain is CreateAuthMiddleware. routes() passes acceptSession false
+// for a chain with a uiAuth hook: the UI session cookie is then removed
+// without being read, and no cookie reaches the handler (see
+// uiSessionAuthRequests).
+func runAuthChain(hooks []auth.Hook, acceptSession bool, logger *logmon.Monitor) chain.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r, credentials := uiSessionAuthRequests(r)
+			r, credentials := uiSessionAuthRequests(r, acceptSession)
 			for _, h := range hooks {
 				id := &auth.Identity{}
 				d, err := h.Auth(credentials, id)
@@ -42,6 +50,11 @@ func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middl
 				if id.Credential() == auth.CredentialBasic && isCrossSiteBasicAuth(r) {
 					swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: cross-site request with browser credentials")
 					return
+				}
+				// A spent token must not reach a model server or peer as a key.
+				if id.Credential() == auth.CredentialUIToken && r.Header.Get("Authorization") != "" {
+					r = r.Clone(r.Context())
+					r.Header.Del("Authorization")
 				}
 				next.ServeHTTP(w, r.WithContext(auth.NewContext(r.Context(), id)))
 				return
