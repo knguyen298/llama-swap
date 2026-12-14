@@ -169,7 +169,7 @@ func TestAuth_UIAuthTokenRefused(t *testing.T) {
 }
 
 func TestAuth_UIAuthTwoKeysPass(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
+	hooks, h := uiAuthChain(t, noneMode())
 	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
 	r := uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{
 		"Authorization": "Bearer " + tok.Value,
@@ -177,6 +177,7 @@ func TestAuth_UIAuthTwoKeysPass(t *testing.T) {
 	})
 	d, _ := runHook(t, hooks[0], r)
 	assert.Equal(t, Pass, d)
+	assert.Len(t, h.tokens, 1, "the token stays open")
 }
 
 func TestAuth_UIAuthOtherKeys(t *testing.T) {
