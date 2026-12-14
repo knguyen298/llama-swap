@@ -18,7 +18,10 @@ import (
 // TestServer_RouteAccess pins which grant each route needs. A new route must
 // be added here, which makes choosing its grant part of reviewing it.
 func TestServer_RouteAccess(t *testing.T) {
-	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	// The uiAuth hook adds the token route, so the table lists it too.
+	s := newTestServerWithConfig(config.Config{Auth: []config.AuthHook{
+		{Use: config.AuthHookUIAuth, Settings: &config.AuthUIAuthSettings{Mode: config.UIAuthModeNone}},
+	}}, newStubRouter(nil, ""), newStubRouter(nil, ""))
 	t.Cleanup(func() { s.store.Close() })
 
 	const (
@@ -51,6 +54,7 @@ func TestServer_RouteAccess(t *testing.T) {
 		"/audiocpp/{audioCppPath...}": upstream,
 
 		"/api/ui/session":                    operator,
+		"POST /api/ui/token":                 operator,
 		"GET /logs":                          operator,
 		"GET /logs/stream":                   operator,
 		"GET /logs/stream/{logMonitorID...}": operator,

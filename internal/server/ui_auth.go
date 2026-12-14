@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
@@ -23,6 +24,7 @@ import (
 const uiSessionCookie = "llama-swap-ui-session"
 const uiSessionPath = "/api/ui/session"
 const uiRequestHeader = "X-Llama-Swap-UI"
+const uiAuthModeHeader = "X-Llama-Swap-UI-Auth"
 
 // uiSessionActiveHeader marks a session probe answered from a session cookie,
 // so the UI offers to sign out only when there is a session to end.
@@ -287,11 +289,21 @@ func uiSessionStreamContext(r *http.Request) (context.Context, context.CancelFun
 //     uiSessionRenewHeader;
 //   - POST signs in with a Bearer key;
 //   - DELETE signs out, and needs no session, so an expired one can too.
-func (s *uiSessions) handler(authMW chain.Middleware) http.Handler {
-	limits := newUISignInLimits()
-	signIn := limitUISignIn(func(peer string) bool {
-		return limits.allow(peer, time.Now())
-	}, authMW(http.HandlerFunc(s.issue)))
+//
+// With a uiAuth hook (tokens not nil), the sign-in is off and the session
+// cookie is never read, so the probe neither marks nor renews a session. A
+// probe that the hook allowed as a UI request reports the hook's mode in
+// uiAuthModeHeader.
+func (s *uiSessions) handler(authMW chain.Middleware, tokens *auth.UITokenTable) http.Handler {
+	var signIn http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		swaputil.SendResponse(w, r, http.StatusNotFound, "not found: the key sign-in is off while the uiAuth hook is set")
+	})
+	if tokens == nil {
+		limits := newUISignInLimits()
+		signIn = limitUISignIn(func(peer string) bool {
+			return limits.allow(peer, time.Now())
+		}, authMW(http.HandlerFunc(s.issue)))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		switch r.Method {
@@ -300,8 +312,12 @@ func (s *uiSessions) handler(authMW chain.Middleware) http.Handler {
 			probe := r.Clone(r.Context())
 			probe.Header.Del("Authorization")
 			probe.Header.Del("X-API-Key")
-			authMW(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				s.probe(w, r, r.Header.Get(uiSessionRenewHeader) == "1")
+			authMW(http.HandlerFunc(func(w http.ResponseWriter, checked *http.Request) {
+				if tokens == nil {
+					s.probe(w, r, r.Header.Get(uiSessionRenewHeader) == "1")
+				} else if id := auth.FromRequest(checked); id != nil && id.Credential() == auth.CredentialUI {
+					w.Header().Set(uiAuthModeHeader, tokens.Mode())
+				}
 				w.WriteHeader(http.StatusNoContent)
 			})).ServeHTTP(w, probe)
 		case http.MethodPost:
@@ -395,18 +411,26 @@ func (s *uiSessions) signOut(w http.ResponseWriter, r *http.Request) {
 // authRequests returns separate requests for auth hooks and downstream
 // handlers, so neither the session cookie nor its decoded API key can reach
 // an upstream or capture.
-func (s *uiSessions) authRequests(r *http.Request) (request, credentials *http.Request) {
+//
+// With accept false, for a chain with a uiAuth hook, the session cookie is
+// not read, so a cookie from an earlier sign-in cannot turn the hook off.
+// The handler's copy then loses the whole Cookie header, so the login
+// proxy's cookie never reaches a model server, a peer or an upstream app.
+// The hooks' copy keeps the other cookies, such as the realtime token.
+func (s *uiSessions) authRequests(r *http.Request, accept bool) (request, credentials *http.Request) {
+	if !accept {
+		if len(r.Header.Values("Cookie")) == 0 {
+			return r, r
+		}
+		request = r.Clone(r.Context())
+		request.Header.Del("Cookie")
+		return request, withoutCookie(r, uiSessionCookie)
+	}
 	session, err := r.Cookie(uiSessionCookie)
 	if err != nil {
 		return r, r
 	}
-	clean := r.Clone(r.Context())
-	clean.Header.Del("Cookie")
-	for _, cookie := range r.Cookies() {
-		if cookie.Name != uiSessionCookie {
-			clean.AddCookie(cookie)
-		}
-	}
+	clean := withoutCookie(r, uiSessionCookie)
 
 	if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" ||
 		!swaputil.SameOriginUIRequest(r) {
@@ -422,4 +446,16 @@ func (s *uiSessions) authRequests(r *http.Request) (request, credentials *http.R
 	check := clean.Clone(clean.Context())
 	check.Header.Set("Authorization", "Bearer "+sess.key)
 	return clean, check
+}
+
+// withoutCookie returns a copy of r without the cookie name.
+func withoutCookie(r *http.Request, name string) *http.Request {
+	out := r.Clone(r.Context())
+	out.Header.Del("Cookie")
+	for _, cookie := range r.Cookies() {
+		if cookie.Name != name {
+			out.AddCookie(cookie)
+		}
+	}
+	return out
 }

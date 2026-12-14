@@ -29,12 +29,20 @@ import (
 //
 // sessions reads the UI's session cookie; nil means ui.session's defaults.
 func CreateAuthMiddleware(hooks []auth.Hook, grantHooks []auth.GrantHook, sessions *uiSessions, logger *logmon.Monitor) chain.Middleware {
+	return runAuthChain(hooks, grantHooks, sessions, true, logger)
+}
+
+// runAuthChain is CreateAuthMiddleware. routes() passes acceptSession false
+// for a chain with a uiAuth hook: the UI session cookie is then removed
+// without being read, and no cookie reaches the handler (see
+// uiSessions.authRequests).
+func runAuthChain(hooks []auth.Hook, grantHooks []auth.GrantHook, sessions *uiSessions, acceptSession bool, logger *logmon.Monitor) chain.Middleware {
 	if sessions == nil {
 		sessions = newUISessions(config.UISessionConfig{})
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r, credentials := sessions.authRequests(r)
+			r, credentials := sessions.authRequests(r, acceptSession)
 			tailcatNode, _ := tailcat.NodeKeyFromContext(r.Context())
 			for _, h := range hooks {
 				id := &auth.Identity{}
@@ -65,6 +73,11 @@ func CreateAuthMiddleware(hooks []auth.Hook, grantHooks []auth.GrantHook, sessio
 						logger.Debugf("%s: match %s %s (adds: %s)", p.Name(), r.Method, r.URL.Path, bag)
 						id.Grants().Merge(bag)
 					}
+				}
+				// A spent token must not reach a model server or peer as a key.
+				if id.Credential() == auth.CredentialUIToken && r.Header.Get("Authorization") != "" {
+					r = r.Clone(r.Context())
+					r.Header.Del("Authorization")
 				}
 				r = r.WithContext(auth.NewContext(r.Context(), id))
 				auth.StripUngrantedHeaderFlags(r)
