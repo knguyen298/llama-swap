@@ -121,7 +121,10 @@ async function recheckSession(signal?: AbortSignal | null): Promise<void> {
 export async function checkSession(): Promise<Response> {
   const revision = sessionRevision;
   const response = await fetchUI(sessionPath, { cache: "no-store" });
-  authMode = response.ok && response.headers.get("X-Llama-Swap-UI-Auth") === "none" ? "none" : "";
+  // A server error says nothing about the mode, so it keeps the last one.
+  if (response.ok || isAuthRejection(response)) {
+    authMode = response.ok && response.headers.get("X-Llama-Swap-UI-Auth") === "none" ? "none" : "";
+  }
   if (revision === sessionRevision && isAuthRejection(response)) {
     needsLogin.set(true);
   }
