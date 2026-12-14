@@ -1244,6 +1244,10 @@
                 ]
             }
         },
+        "uiAuth": {
+            "$ref": "#/properties/auth",
+            "description": "Ordered chain of auth hooks for requests on the -listen-ui listener, in the same format as auth. When uiAuth is not set, the -listen-ui listener uses the same chain as auth (or apiKeys). [{use: allow}] turns off auth on that listener, for a reverse proxy that logs users in. Has no effect without -listen-ui. May be combined with apiKeys."
+        },
         "tailcat": {
             "type": "object",
             "properties": {
