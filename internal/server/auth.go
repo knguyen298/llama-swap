@@ -23,9 +23,40 @@ import (
 // check below still applies: the browser may have attached that credential
 // to a request another site started.
 func CreateAuthMiddleware(hooks []auth.Hook, logger *logmon.Monitor) chain.Middleware {
+	return runAuthChain(hooks, true, logger)
+}
+
+// createAuthMiddleware returns the auth middleware of every route that needs
+// a grant. It is the one place that picks a hook list: uiAuthHooks for the
+// -listen-ui listener, authHooks for the main and Tailcat listeners. While
+// -listen-ui is set, the main listener ignores the UI session cookie, so it
+// accepts only credentials the client sends itself.
+func (s *Server) createAuthMiddleware() chain.Middleware {
+	logger := s.logs.ProxyLogs
+	main := runAuthChain(s.authHooks, !s.cfg.UIListenerEnabled(), logger)
+	tailcat := runAuthChain(s.authHooks, true, logger)
+	ui := runAuthChain(s.uiAuthHooks, true, logger)
+	return func(next http.Handler) http.Handler {
+		mainNext, tailcatNext, uiNext := main(next), tailcat(next), ui(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch requestListener(r.Context()) {
+			case listenerUI:
+				uiNext.ServeHTTP(w, r)
+			case listenerTailcat:
+				tailcatNext.ServeHTTP(w, r)
+			default:
+				mainNext.ServeHTTP(w, r)
+			}
+		})
+	}
+}
+
+// runAuthChain is CreateAuthMiddleware. With acceptSession false the UI
+// session cookie is removed but not read.
+func runAuthChain(hooks []auth.Hook, acceptSession bool, logger *logmon.Monitor) chain.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r, credentials := uiSessionAuthRequests(r)
+			r, credentials := uiSessionAuthRequests(r, acceptSession)
 			for _, h := range hooks {
 				id := &auth.Identity{}
 				d, err := h.Auth(credentials, id)

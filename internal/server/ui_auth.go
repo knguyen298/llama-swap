@@ -121,7 +121,8 @@ func issueUISession(w http.ResponseWriter, r *http.Request) {
 
 // Return separate requests for auth hooks and downstream handlers so neither
 // the session cookie nor its decoded API key can reach an upstream or capture.
-func uiSessionAuthRequests(r *http.Request) (request, credentials *http.Request) {
+// With accept false the cookie is removed but its key is not used.
+func uiSessionAuthRequests(r *http.Request, accept bool) (request, credentials *http.Request) {
 	session, err := r.Cookie(uiSessionCookie)
 	if err != nil {
 		return r, r
@@ -134,7 +135,7 @@ func uiSessionAuthRequests(r *http.Request) (request, credentials *http.Request)
 		}
 	}
 
-	if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" ||
+	if !accept || r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Key") != "" ||
 		!sameOriginUIRequest(r) {
 		return clean, clean
 	}
