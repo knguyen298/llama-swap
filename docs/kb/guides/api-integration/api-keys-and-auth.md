@@ -434,7 +434,8 @@ What changes with the hook:
   from `POST /api/ui/token` for each model request. A token works once,
   expires after 120 seconds and can use the models in `models`.
 - A request without a key that does not come from the UI's own page gets a
-  `401`. A request without a key to a model route gets a `403`.
+  `401`. A request without a key from the UI's own page to a model route,
+  without a token, gets a `403`.
 - API keys work as before. A wrong key still gets a `401`.
 - The key sign-in is off: `POST /api/ui/session` answers `404`, and an old
   session cookie is ignored.
