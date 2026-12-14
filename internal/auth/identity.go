@@ -13,6 +13,12 @@ const (
 	CredentialBasic             // Authorization: Basic, password field
 	CredentialBearer            // Authorization: Bearer
 	CredentialHeader            // x-api-key
+	// CredentialUI is a keyless request from the web UI's own page, which
+	// the uiAuth hook trusts because a reverse proxy logged the user in.
+	CredentialUI
+	// CredentialUIToken is a one-use token from POST /api/ui/token, in
+	// Authorization: Bearer or in the realtime token cookie.
+	CredentialUIToken
 )
 
 func (c Credential) String() string {
@@ -23,6 +29,10 @@ func (c Credential) String() string {
 		return "bearer"
 	case CredentialHeader:
 		return "x-api-key"
+	case CredentialUI:
+		return "ui"
+	case CredentialUIToken:
+		return "ui-token"
 	default:
 		return "none"
 	}

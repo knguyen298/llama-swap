@@ -73,6 +73,7 @@ var constructors = map[config.AuthHookName]func(config.AuthHookSettings, Logger)
 	config.AuthHookAnonymous: newHookAnonymous,
 	config.AuthHookAPIKeys:   newHookAPIKeys,
 	config.AuthHookAuthFile:  newHookAuthFile,
+	config.AuthHookUIAuth:    newHookUIAuth,
 }
 
 // NewHooks builds the chain from a validated config, typically
