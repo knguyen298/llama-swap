@@ -31,6 +31,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if _, ok := raw["uiAuth"]; ok {
+		return Config{}, fmt.Errorf("uiAuth: the top-level uiAuth key is gone; uiAuth is now a hook in the auth list (auth: [{use: uiAuth, settings: {mode: none}}, ...])")
+	}
 
 	var node yaml.Node
 	if err = node.Encode(raw); err != nil {
