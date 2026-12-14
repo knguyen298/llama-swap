@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -33,11 +34,13 @@ func uiListenerServer(t *testing.T, cfg config.Config) *Server {
 
 var routeWildcard = regexp.MustCompile(`\{[^}]*\}`)
 
-// routeRequest builds a request that the mux matches to pattern.
-func routeRequest(pattern string) *http.Request {
-	method, path := http.MethodGet, pattern
+// routeRequests builds requests that the mux matches to pattern: one with
+// the pattern's method, or one for each common method when it has none.
+// GET requests come once more as a WebSocket upgrade.
+func routeRequests(pattern string) []*http.Request {
+	methods, path := []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete}, pattern
 	if m, p, ok := strings.Cut(pattern, " "); ok {
-		method, path = m, p
+		methods, path = []string{m}, p
 	}
 	path = routeWildcard.ReplaceAllStringFunc(path, func(w string) string {
 		switch {
@@ -49,7 +52,17 @@ func routeRequest(pattern string) *http.Request {
 			return "sample"
 		}
 	})
-	return httptest.NewRequest(method, path, nil)
+	var out []*http.Request
+	for _, method := range methods {
+		out = append(out, httptest.NewRequest(method, path, nil))
+		if method == http.MethodGet {
+			upgrade := httptest.NewRequest(method, path, nil)
+			upgrade.Header.Set("Connection", "Upgrade")
+			upgrade.Header.Set("Upgrade", "websocket")
+			out = append(out, upgrade)
+		}
+	}
+	return out
 }
 
 // TestServer_ListenersUseTheirAuthChain sends a request for every registered
@@ -74,21 +87,32 @@ func TestServer_ListenersUseTheirAuthChain(t *testing.T) {
 		{"ui", s.ServeUIHTTP, uiHook, mainHook},
 	}
 	for pattern, need := range s.routeAccess {
-		if _, matched := s.mux.Handler(routeRequest(pattern)); matched != pattern {
-			t.Errorf("the sample request for %q matched %q; fix routeRequest", pattern, matched)
-			continue
-		}
-		for _, l := range listeners {
-			mainHook.calls, uiHook.calls = 0, 0
-			w := httptest.NewRecorder()
-			l.serve(w, routeRequest(pattern))
-			if need == "" {
-				assert.Zero(t, mainHook.calls+uiHook.calls, "%s listener, public route %q ran an auth hook", l.name, pattern)
+		for _, req := range routeRequests(pattern) {
+			if _, matched := s.mux.Handler(req); matched != pattern {
+				t.Errorf("the sample %s request for %q matched %q; fix routeRequests", req.Method, pattern, matched)
 				continue
 			}
-			assert.Equal(t, http.StatusUnauthorized, w.Code, "%s listener, route %q", l.name, pattern)
-			assert.Equal(t, 1, l.ran.calls, "%s listener, route %q: its own hooks must run", l.name, pattern)
-			assert.Zero(t, l.other.calls, "%s listener, route %q: the other listener's hooks ran", l.name, pattern)
+			for _, l := range listeners {
+				mainHook.calls, uiHook.calls = 0, 0
+				w := httptest.NewRecorder()
+				l.serve(w, req.Clone(req.Context()))
+				what := fmt.Sprintf("%s listener, %s %q (upgrade %t)", l.name, req.Method, pattern, req.Header.Get("Upgrade") != "")
+				if need == "" {
+					assert.Zero(t, mainHook.calls+uiHook.calls, "%s: a public route ran an auth hook", what)
+					continue
+				}
+				if pattern == uiSessionPath && req.Method != http.MethodGet {
+					// The session handler answers other methods with a 405,
+					// and refuses a sign-in without a same-origin Bearer key,
+					// or on the main listener, before any hook runs.
+					assert.Zero(t, mainHook.calls+uiHook.calls, what)
+					assert.Contains(t, []int{http.StatusNotFound, http.StatusForbidden, http.StatusMethodNotAllowed}, w.Code, what)
+					continue
+				}
+				assert.Equal(t, http.StatusUnauthorized, w.Code, what)
+				assert.Equal(t, 1, l.ran.calls, "%s: its own hooks must run", what)
+				assert.Zero(t, l.other.calls, "%s: the other listener's hooks ran", what)
+			}
 		}
 	}
 }
@@ -147,8 +171,16 @@ func TestServer_NewBuildsUIAuthHooks(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, version(same.ServeUIHTTP, ""), "uiAuth unset, UI listener without a key")
 	assert.Equal(t, http.StatusOK, version(same.ServeUIHTTP, "k1"), "uiAuth unset, UI listener with a key")
 
-	_, err := New(config.Config{UIAuth: []config.AuthHook{{Use: config.AuthHookAuthFile, Settings: &config.AuthAuthFileSettings{Path: "/does/not/exist.yaml"}}}},
-		logmon.NewGroup(io.Discard, true, true, true), nil, nil, BuildInfo{}, nil, nil, nil, nil)
+	// A uiAuth hook that can't be built stops New only with -listen-ui.
+	broken := config.Config{UIAuth: []config.AuthHook{{Use: config.AuthHookAuthFile, Settings: &config.AuthAuthFileSettings{Path: "/does/not/exist.yaml"}}}}
+	st, err := sqlite.New("", "")
+	require.NoError(t, err)
+	t.Cleanup(func() { st.Close() })
+	unused, err := New(broken, logmon.NewGroup(io.Discard, true, true, true), nil, st, BuildInfo{}, nil, nil, nil, nil)
+	require.NoError(t, err, "uiAuth without -listen-ui")
+	unused.Shutdown(time.Second)
+	broken.SetUIListenerEnabled(true)
+	_, err = New(broken, logmon.NewGroup(io.Discard, true, true, true), nil, st, BuildInfo{}, nil, nil, nil, nil)
 	assert.ErrorContains(t, err, "uiAuth[0] (authFile)")
 }
 
@@ -325,4 +357,126 @@ func TestServer_RoutesOnlyRegisteredInRouteTable(t *testing.T) {
 	}
 	// route_table.go's own calls must still be found, or this test matches nothing.
 	assert.NotZero(t, found, "found no Handle calls in route_table.go")
+}
+
+// TestServer_UIListenerRefusesCrossSite checks the UI listener's checks for
+// requests that another site starts, with uiAuth allow.
+func TestServer_UIListenerRefusesCrossSite(t *testing.T) {
+	s := uiListenerServer(t, config.Config{
+		RequiredAPIKeys: []string{"k1"},
+		UIAuth:          []config.AuthHook{{Use: config.AuthHookAllow}},
+	})
+	request := func(method, path, site string) *http.Request {
+		r := httptest.NewRequest(method, path, strings.NewReader(`{"model":"m1"}`))
+		r.Host = "llm.example.com"
+		if site != "" {
+			r.Header.Set("Sec-Fetch-Site", site)
+			r.Header.Set("Sec-Fetch-Mode", "no-cors")
+		}
+		if site != "same-origin" && site != "" {
+			r.Header.Set("Origin", "https://other.example.com")
+		} else if site == "same-origin" {
+			r.Header.Set("Origin", "https://llm.example.com")
+		}
+		r.Header.Set("Cookie", "authelia_session=login")
+		return r
+	}
+	cases := []struct {
+		method, path, contentType string
+		upgrade                   bool
+	}{
+		{http.MethodPost, "/api/models/unload", "", false},
+		{http.MethodPost, "/api/models/pause", "", false},
+		{http.MethodPost, "/v1/chat/completions", "text/plain", false},
+		{http.MethodGet, "/unload", "", false},
+		{http.MethodGet, "/v1/realtime?model=m1", "", true},
+	}
+	for _, c := range cases {
+		for _, site := range []string{"same-site", "cross-site", "same-origin"} {
+			r := request(c.method, c.path, site)
+			if c.contentType != "" {
+				r.Header.Set("Content-Type", c.contentType)
+			}
+			if c.upgrade {
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Upgrade", "websocket")
+			}
+			w := httptest.NewRecorder()
+			s.ServeUIHTTP(w, r)
+			if site == "same-origin" {
+				assert.NotEqual(t, http.StatusForbidden, w.Code, "%s %s %s", site, c.method, c.path)
+			} else {
+				assert.Equal(t, http.StatusForbidden, w.Code, "%s %s %s", site, c.method, c.path)
+			}
+		}
+	}
+
+	// No fetch metadata: Origin is compared with Host on requests that
+	// change state.
+	r := request(http.MethodPost, "/api/models/pause", "")
+	r.Header.Set("Origin", "https://other.example.com")
+	w := httptest.NewRecorder()
+	s.ServeUIHTTP(w, r)
+	assert.Equal(t, http.StatusForbidden, w.Code, "POST with a foreign Origin and no fetch metadata")
+
+	// A link from another site to the web UI still opens it.
+	r = request(http.MethodGet, "/ui/", "cross-site")
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	w = httptest.NewRecorder()
+	s.ServeUIHTTP(w, r)
+	assert.NotEqual(t, http.StatusForbidden, w.Code, "cross-site navigation to /ui/")
+	r = request(http.MethodGet, "/running", "cross-site")
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	w = httptest.NewRecorder()
+	s.ServeUIHTTP(w, r)
+	assert.Equal(t, http.StatusForbidden, w.Code, "cross-site navigation to an API page")
+
+	// Clients that send neither fetch metadata nor Origin, such as a script
+	// through the proxy, are not browsers on another site.
+	r = httptest.NewRequest(http.MethodPost, "/api/models/pause", nil)
+	w = httptest.NewRecorder()
+	s.ServeUIHTTP(w, r)
+	assert.Equal(t, http.StatusOK, w.Code, "client without fetch metadata or Origin")
+
+	// A WebSocket from another origin gets a 403 whatever the credential.
+	keyed := uiListenerServer(t, config.Config{RequiredAPIKeys: []string{"k1"}})
+	r = httptest.NewRequest(http.MethodGet, "/v1/realtime?model=m1", nil)
+	r.Host = "llm.example.com"
+	r.Header.Set("Origin", "https://other.example.com")
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Authorization", "Bearer k1")
+	w = httptest.NewRecorder()
+	keyed.ServeUIHTTP(w, r)
+	assert.Equal(t, http.StatusForbidden, w.Code, "cross-origin WebSocket with a key")
+}
+
+// TestServer_UIListenerDropsCookies checks that no cookie from the UI
+// listener, such as the proxy's login, reaches a local model or a peer.
+func TestServer_UIListenerDropsCookies(t *testing.T) {
+	s := uiListenerServer(t, config.Config{
+		RequiredAPIKeys: []string{"k1"},
+		UIAuth:          []config.AuthHook{{Use: config.AuthHookAllow}},
+	})
+	var reached []string
+	record := func(name string) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			reached = append(reached, name)
+			assert.Empty(t, r.Header.Get("Cookie"), "%s got a cookie", name)
+			w.WriteHeader(http.StatusOK)
+		}
+	}
+	local, peer := newStubRouter([]string{"m1"}, ""), newStubRouter([]string{"p1"}, "")
+	local.serveHTTP, peer.serveHTTP = record("local"), record("peer")
+	s.local, s.peer = local, peer
+
+	for _, model := range []string{"m1", "p1"} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Cookie", "authelia_session=login; other=1")
+		w := httptest.NewRecorder()
+		s.ServeUIHTTP(w, r)
+		assert.Equal(t, http.StatusOK, w.Code, model)
+	}
+	assert.Equal(t, []string{"local", "peer"}, reached)
 }

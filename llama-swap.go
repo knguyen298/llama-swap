@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -99,23 +98,6 @@ func configureTailcatListener(cfg *config.Config, keyPath string) error {
 	return nil
 }
 
-// configureUIListener records whether -listen-ui is set and returns warnings
-// about the UI auth chain for main to log.
-func configureUIListener(cfg *config.Config, addr string) []string {
-	enabled := addr != ""
-	cfg.SetUIListenerEnabled(enabled)
-	if !enabled {
-		if cfg.UIAuth != nil {
-			return []string{"uiAuth is set but -listen-ui is not: uiAuth has no effect"}
-		}
-		return nil
-	}
-	if slices.ContainsFunc(cfg.EffectiveUIAuth(), func(h config.AuthHook) bool { return h.Use == config.AuthHookAllow }) {
-		return []string{"the -listen-ui listener lets requests in without auth (uiAuth or auth ends with allow): make sure only a reverse proxy that logs users in can reach it"}
-	}
-	return nil
-}
-
 func loadTailcatListenerKey(keyPath string, enabled bool) (*tailcat.PrivateKey, error) {
 	if !enabled {
 		return nil, nil
@@ -143,24 +125,6 @@ func serveUnixHTTP(srv *http.Server, path, certFile, keyFile string) error {
 		return srv.ServeTLS(listener, certFile, keyFile)
 	}
 	return srv.Serve(listener)
-}
-
-// serveHTTP serves srv on addr: a Unix socket for unix:///absolute/path,
-// otherwise TCP. Both use TLS when certFile and keyFile are set. name is the
-// listener's name in the startup log.
-func serveHTTP(srv *http.Server, name, addr, certFile, keyFile string, log *logmon.Monitor) error {
-	useTLS := certFile != "" || keyFile != ""
-	if socketPath, ok := strings.CutPrefix(addr, "unix://"); ok {
-		log.Infof("%s listening on Unix socket %s (TLS=%t)", name, socketPath, useTLS)
-		return serveUnixHTTP(srv, socketPath, certFile, keyFile)
-	}
-	srv.Addr = addr
-	if useTLS {
-		log.Infof("%s listening with TLS on %s", name, listenURL("https", addr))
-		return srv.ListenAndServeTLS(certFile, keyFile)
-	}
-	log.Infof("%s listening on %s", name, listenURL("http", addr))
-	return srv.ListenAndServe()
 }
 
 // listenURL formats a listen address as a URL for the startup log. An empty
@@ -198,7 +162,6 @@ func main() {
 	flagCertFile := flag.String("tls-cert-file", "", "TLS certificate file")
 	flagKeyFile := flag.String("tls-key-file", "", "TLS key file")
 	flagListenTailcat := flag.String("listen-tailcat", "", "path to Tailcat server PrivateKey JSON file")
-	flagListenUI := flag.String("listen-ui", "", "second TCP address or unix:///absolute/path for the web UI, checked with uiAuth (default: off)")
 	flagVersion := flag.Bool("version", false, "show version and exit")
 	flagWatchConfig := flag.Bool("watch-config", false, "reload config on file change")
 	flagValidate := flag.Bool("validate", false, "validate the config file and exit (without starting the server)")
@@ -247,9 +210,6 @@ func main() {
 	if err != nil {
 		slog.Error("failed to load -listen-tailcat key", "error", err)
 		os.Exit(1)
-	}
-	for _, warning := range configureUIListener(&cfg, *flagListenUI) {
-		slog.Warn(warning)
 	}
 
 	// Loggers are wired per cfg.LogToStdout: the selected streams feed
@@ -390,26 +350,13 @@ func main() {
 	}
 
 	httpServer := &http.Server{
+		Addr: listenAddr,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			activeMu.RLock()
 			srv := activeSrv
 			activeMu.RUnlock()
 			srv.ServeHTTP(w, r)
 		}),
-	}
-
-	// uiServer is the -listen-ui listener. It serves the same handler, but
-	// its requests are checked with the uiAuth chain.
-	var uiServer *http.Server
-	if *flagListenUI != "" {
-		uiServer = &http.Server{
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				activeMu.RLock()
-				srv := activeSrv
-				activeMu.RUnlock()
-				srv.ServeUIHTTP(w, r)
-			}),
-		}
 	}
 
 	// reload guards against overlapping reloads triggered by concurrent signals
@@ -441,9 +388,6 @@ func main() {
 		if err := configureTailcatListener(&newCfg, *flagListenTailcat); err != nil {
 			proxyLog.Warnf("failed to reload config: %v", err)
 			return
-		}
-		for _, warning := range configureUIListener(&newCfg, *flagListenUI) {
-			proxyLog.Warn(warning)
 		}
 
 		newStorePaths := configStorePaths(newCfg)
@@ -548,23 +492,25 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
-	useUnix := strings.HasPrefix(listenAddr, "unix://")
+	socketPath, useUnix := strings.CutPrefix(listenAddr, "unix://")
 	go func() {
-		startErr := serveHTTP(httpServer, "llama-swap", listenAddr, *flagCertFile, *flagKeyFile, proxyLog)
+		var startErr error
+		switch {
+		case useUnix:
+			proxyLog.Infof("llama-swap listening on Unix socket %s (TLS=%t)", socketPath, useTLS)
+			startErr = serveUnixHTTP(httpServer, socketPath, *flagCertFile, *flagKeyFile)
+		case useTLS:
+			proxyLog.Infof("llama-swap listening with TLS on %s", listenURL("https", listenAddr))
+			startErr = httpServer.ListenAndServeTLS(*flagCertFile, *flagKeyFile)
+		default:
+			proxyLog.Infof("llama-swap listening on %s", listenURL("http", listenAddr))
+			startErr = httpServer.ListenAndServe()
+		}
 		if startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {
 			slog.Error("http server error", "error", startErr)
 			os.Exit(1)
 		}
 	}()
-	if uiServer != nil {
-		go func() {
-			startErr := serveHTTP(uiServer, "llama-swap web UI", *flagListenUI, *flagCertFile, *flagKeyFile, proxyLog)
-			if startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {
-				slog.Error("-listen-ui server error", "error", startErr)
-				os.Exit(1)
-			}
-		}()
-	}
 
 	if !useUnix && !swaputil.IsLoopbackAddr(listenAddr) {
 		_, port, _ := net.SplitHostPort(listenAddr)
@@ -611,11 +557,6 @@ func main() {
 				defer cancel()
 				if err := httpServer.Shutdown(shutdownCtx); err != nil {
 					proxyLog.Warnf("http server shutdown error: %v", err)
-				}
-				if uiServer != nil {
-					if err := uiServer.Shutdown(shutdownCtx); err != nil {
-						proxyLog.Warnf("-listen-ui server shutdown error: %v", err)
-					}
 				}
 				if tailcatRuntime != nil {
 					if err := tailcatRuntime.Close(shutdownCtx); err != nil {

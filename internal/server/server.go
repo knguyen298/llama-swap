@@ -42,8 +42,8 @@ type Server struct {
 	// effects behind.
 	authHooks []auth.Hook
 
-	// uiAuthHooks is the auth chain for requests on the -listen-ui listener,
-	// built from cfg.UIAuth. It is authHooks itself when uiAuth is not set.
+	// uiAuthHooks is the auth chain for requests on the -listen-ui listener.
+	// See newUIAuthHooks.
 	uiAuthHooks []auth.Hook
 
 	logs *logmon.Group
@@ -119,34 +119,6 @@ type tailcatRequestContextKey struct{}
 func isTailcatRequest(ctx context.Context) bool {
 	marked, _ := ctx.Value(tailcatRequestContextKey{}).(bool)
 	return marked
-}
-
-type uiRequestContextKey struct{}
-
-func markUIRequest(ctx context.Context) context.Context {
-	return context.WithValue(ctx, uiRequestContextKey{}, true)
-}
-
-// listener names the listener a request came in on.
-type listener int
-
-const (
-	listenerMain listener = iota
-	listenerUI
-	listenerTailcat
-)
-
-// requestListener reports the listener a request came in on. Only
-// ServeUIHTTP and ServeTailcatHTTP mark a request, so a client can't choose.
-// The Tailcat mark wins, so a Tailcat request is never a UI request.
-func requestListener(ctx context.Context) listener {
-	if isTailcatRequest(ctx) {
-		return listenerTailcat
-	}
-	if marked, _ := ctx.Value(uiRequestContextKey{}).(bool); marked {
-		return listenerUI
-	}
-	return listenerMain
 }
 
 // ActiveProfile returns the active runtime profile, or an empty string when no
@@ -306,12 +278,9 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 	if err != nil {
 		return nil, fmt.Errorf("building auth hooks: %w", err)
 	}
-	uiAuthHooks := authHooks
-	if cfg.UIAuth != nil {
-		uiAuthHooks, err = auth.NewHooksFor("uiAuth", cfg.UIAuth, logs.ProxyLogs)
-		if err != nil {
-			return nil, fmt.Errorf("building uiAuth hooks: %w", err)
-		}
+	uiAuthHooks, err := newUIAuthHooks(cfg, authHooks, logs.ProxyLogs)
+	if err != nil {
+		return nil, err
 	}
 
 	var local router.LocalRouter
@@ -560,7 +529,7 @@ func (s *Server) routes() {
 	rt.publicFunc("/ui", func(w http.ResponseWriter, r *http.Request) {
 		redirectRelative(w, "ui/", http.StatusPermanentRedirect)
 	})
-	rt.publicFunc("GET /ui/", s.handleUI)
+	rt.publicFunc("GET /ui/", s.uiListenerPage(s.handleUI))
 	rt.handleGuarded(uiSessionPath, grant.Operator, func(guard chain.Middleware) http.Handler {
 		return s.uiListenerSignIn(newUISessionHandler(guard))
 	})
@@ -632,16 +601,6 @@ func (s *Server) routes() {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
-}
-
-// ServeUIHTTP serves a request from the -listen-ui listener. It runs the same
-// handler as ServeHTTP, but the auth middleware uses the uiAuth chain.
-func (s *Server) ServeUIHTTP(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.UIListenerEnabled() {
-		http.NotFound(w, r)
-		return
-	}
-	s.handler.ServeHTTP(w, r.WithContext(markUIRequest(r.Context())))
 }
 
 // ServeTailcatHTTP applies Tailcat's deliberately narrow HTTP capability

@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"path"
 	"strings"
-
-	"github.com/mostlygeek/llama-swap/internal/swaputil"
 )
 
 // uiFS holds the UI build served under /ui/. Its value depends on build tags:
@@ -63,34 +61,7 @@ func serveCompressedFile(fsys http.FileSystem, w http.ResponseWriter, r *http.Re
 
 // handleUI serves the embedded SPA under /ui/.
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
-	if s.uiOnOtherListener(r) {
-		swaputil.SendResponse(w, r, http.StatusNotFound, uiOnOtherListenerMessage)
-		return
-	}
 	serveUI(uiFS, w, r)
-}
-
-const uiOnOtherListenerMessage = "not found: the web UI is served on the -listen-ui address"
-
-// uiOnOtherListener reports a request to the main listener while -listen-ui
-// is set. The main listener ignores the UI session cookie then, so the web
-// UI could not sign in there.
-func (s *Server) uiOnOtherListener(r *http.Request) bool {
-	return s.cfg.UIListenerEnabled() && requestListener(r.Context()) == listenerMain
-}
-
-// uiListenerSignIn refuses a sign-in on the main listener while -listen-ui is
-// set, so no session cookie is issued where it would be ignored. The GET
-// probe still goes through the auth chain.
-func (s *Server) uiListenerSignIn(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && s.uiOnOtherListener(r) {
-			w.Header().Set("Cache-Control", "no-store")
-			swaputil.SendResponse(w, r, http.StatusNotFound, uiOnOtherListenerMessage)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // serveUI serves the SPA from fsys. Real files are served with compression

@@ -37,33 +37,6 @@ func TestConfigureTailcatListener_DisabledWithoutFlag(t *testing.T) {
 	assert.False(t, cfg.TailcatEnabled())
 }
 
-func TestConfigureUIListener_RecordsFlag(t *testing.T) {
-	cfg := config.Config{RequiredAPIKeys: []string{"k1"}}
-	assert.Empty(t, configureUIListener(&cfg, "127.0.0.1:8081"))
-	assert.True(t, cfg.UIListenerEnabled())
-
-	assert.Empty(t, configureUIListener(&cfg, ""))
-	assert.False(t, cfg.UIListenerEnabled())
-}
-
-func TestConfigureUIListener_WarnsUIAuthWithoutFlag(t *testing.T) {
-	cfg := config.Config{UIAuth: []config.AuthHook{{Use: config.AuthHookAllow}}}
-	warnings := configureUIListener(&cfg, "")
-	require.Len(t, warnings, 1)
-	assert.Contains(t, warnings[0], "no effect")
-}
-
-func TestConfigureUIListener_WarnsOpenUIListener(t *testing.T) {
-	for name, cfg := range map[string]config.Config{
-		"uiAuth allow": {RequiredAPIKeys: []string{"k1"}, UIAuth: []config.AuthHook{{Use: config.AuthHookAllow}}},
-		"no auth":      {},
-	} {
-		warnings := configureUIListener(&cfg, "127.0.0.1:8081")
-		require.Len(t, warnings, 1, name)
-		assert.Contains(t, warnings[0], "without auth", name)
-	}
-}
-
 func TestLoadTailcatListenerKey_InvalidFile(t *testing.T) {
 	_, err := loadTailcatListenerKey(filepath.Join(t.TempDir(), "missing.private.json"), true)
 	require.ErrorContains(t, err, "-listen-tailcat")
