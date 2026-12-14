@@ -1,10 +1,10 @@
 ---
 title: API keys, access control, and keeping secrets out of your config
-summary: Require API keys with apiKeys or an auth hook chain, limit keys to models and endpoints with authFile, store keys as hashes, keep secrets in env macros.
+summary: Require API keys with apiKeys or an auth hook chain, limit keys with authFile, let a reverse proxy log in web UI users with -listen-ui and uiAuth.
 category: guides
-tags: [security, api-keys, auth, authfile, grants, roles, secrets, env, rate-limit, users, permissions, access-control, hash, sha256]
-config_keys: [apiKeys, auth, macros, peers.*.apiKey, models.*.env]
-updated: 2026-12-11
+tags: [security, api-keys, auth, authfile, grants, roles, secrets, env, rate-limit, users, permissions, access-control, hash, sha256, web-ui, reverse-proxy, authelia, traefik, listen-ui]
+config_keys: [apiKeys, auth, uiAuth, macros, peers.*.apiKey, models.*.env]
+updated: 2026-12-14
 ---
 
 # API keys and keeping secrets out of your config
@@ -218,6 +218,90 @@ Bearer and `x-api-key` credentials are not affected, nor are non-browser
 clients. If a browser app on another origin gets that 403, have it send
 `Authorization: Bearer <key>` instead of relying on the browser's Basic login.
 
+## Letting a reverse proxy log in web UI users: -listen-ui and uiAuth
+
+If a proxy such as Authelia already logs people in, you can let it guard the
+web UI and keep API keys for API clients. Start llama-swap with a second
+listener:
+
+```console
+$ llama-swap -config config.yaml -listen :8080 -listen-ui :8081
+```
+
+Both listeners serve the same routes. The difference is the auth chain:
+
+- The main listener (`-listen`) checks `auth` (or `apiKeys`).
+- The UI listener (`-listen-ui`) checks `uiAuth`. If `uiAuth` is not set, it
+  checks `auth`, the same as the main listener.
+
+`uiAuth` is a hook list in the same format as `auth`. With
+`uiAuth: [{use: allow}]`, the UI listener lets every request in, so the proxy
+decides who gets in:
+
+```yaml
+apiKeys:
+  - "${env.LLAMA_SWAP_KEY}"
+uiAuth:
+  - use: allow
+```
+
+While `-listen-ui` is set, the main listener accepts only a key that the
+client sends itself (`Authorization`, `x-api-key` or Basic). It ignores the
+web UI's sign-in cookie. If you open `/ui/` on the main listener, you get
+`404 not found: the web UI is served on the -listen-ui address`. Open the web
+UI through the proxy.
+
+Both listeners take a TCP address or `unix:///absolute/path`, and both use
+TLS when `-tls-cert-file` and `-tls-key-file` are set. In the docker image,
+set `LLAMA_SWAP_LISTEN_UI`. Tailcat clients always use `auth`.
+
+### A Traefik layout
+
+The proxy sends API clients that carry a key to the main listener. It sends
+everything else through the login to the UI listener. This example is Traefik
+v3 dynamic configuration. Traefik v2 calls the matcher `HeadersRegexp`.
+`authelia` is the `forwardAuth` middleware that you already use.
+
+```yaml
+http:
+  routers:
+    llama-swap-api:            # API clients: no login, key checked by llama-swap
+      rule: "Host(`llm.example.com`) && PathPrefix(`/v1/`) && HeaderRegexp(`Authorization`, `^Bearer sk-`)"
+      priority: 100
+      service: llama-swap-main
+    llama-swap-ui:             # browsers: login first
+      rule: "Host(`llm.example.com`)"
+      priority: 10
+      middlewares: [authelia]
+      service: llama-swap-ui
+  services:
+    llama-swap-main:
+      loadBalancer:
+        servers: [{url: "http://llama-swap:8080"}]
+    llama-swap-ui:
+      loadBalancer:
+        servers: [{url: "http://llama-swap:8081"}]
+```
+
+The rule matches keys that start with `sk-`. Change it if your keys do not.
+Add other paths that API clients use, such as `/upstream/`, to the first
+router.
+
+What goes wrong:
+
+- **The UI listener is reachable without the proxy.** With `allow`, anyone
+  who can reach that port gets the whole web UI, including inference, model
+  unloads and logs. Do not publish the port. Keep it on a network that only
+  the proxy can reach. llama-swap logs a warning at startup when the UI
+  listener has no auth.
+- **A web UI request goes to the main listener.** The web UI sends no key,
+  so the main listener answers `401`. For example, the Playground calls
+  `/v1/chat/completions`. If the first router matches it, the Playground
+  fails with a 401. Keep the `Authorization` check in that rule.
+- **`uiAuth` without `-listen-ui`** does nothing. llama-swap logs a warning.
+- With `-config-dir`, `uiAuth` lists from several files are joined in
+  filename order, like `auth`.
+
 ## Keep the keys out of the file
 
 Use env macros so the config itself is safe to commit:
@@ -277,5 +361,5 @@ the problem survives.
 
 ## Related
 
-- `reference/config/apiKeys`, `reference/config/peers`
+- `reference/config/apiKeys` (also covers `auth` and `uiAuth`), `reference/config/peers`
 - `guides/configuration/macros` — how env macros resolve
