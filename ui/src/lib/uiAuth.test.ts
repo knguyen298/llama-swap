@@ -1,13 +1,44 @@
 import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acceptSession, apiFetch, checkSession, loginRequired, mintUIToken, uiAuthMode } from "./uiAuth";
+import {
+  acceptSession,
+  apiFetch,
+  checkSession,
+  loginRequired,
+  mintUIToken,
+  proxyLogin,
+  reloadGuardMs,
+  reloadStampKey,
+  uiAuthMode,
+} from "./uiAuth";
 
 const fetchMock = vi.fn<typeof fetch>();
+const reload = vi.fn();
+let storage: Map<string, string>;
+let storageFails = false;
+
+const sessionStorageStub = {
+  getItem: (key: string) => {
+    if (storageFails) throw new DOMException("denied", "SecurityError");
+    return storage.get(key) ?? null;
+  },
+  setItem: (key: string, value: string) => {
+    if (storageFails) throw new DOMException("denied", "SecurityError");
+    storage.set(key, value);
+  },
+};
+
+function stubWindow(pathname: string) {
+  vi.stubGlobal("window", { location: { pathname, origin: "http://swap.test", reload }, sessionStorage: sessionStorageStub });
+}
 
 beforeEach(async () => {
   fetchMock.mockReset();
+  reload.mockReset();
+  storage = new Map();
+  storageFails = false;
   vi.stubGlobal("fetch", fetchMock);
-  vi.stubGlobal("window", { location: { pathname: "/prefix/ui/", origin: "http://swap.test" } });
+  stubWindow("/prefix/ui/");
   // A session check without the mode header leaves none mode.
   fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
   await checkSession();
@@ -154,7 +185,7 @@ describe("UI tokens in none mode", () => {
 
     const response = await apiFetch(path, method === "POST" ? { method, body: "{}" } : undefined);
     expect(response.status).toBe(200);
-    expect(tokenRequest(0)).toEqual({ path: "/prefix/api/ui/token", body: { method, path: binding } });
+    expect(tokenRequest(0)).toEqual({ path: "/prefix/api/ui/token", body: { method, path: binding, prefix: "/prefix" } });
     expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
     expect(authorization(1)).toBe("Bearer tok-1");
   });
@@ -247,9 +278,182 @@ describe("UI tokens in none mode", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("mints a realtime token with the bound path", async () => {
+  it("mints a realtime token with the bound path and the mount prefix", async () => {
     fetchMock.mockResolvedValueOnce(tokenResponse("tok-rt"));
     await expect(mintUIToken("get", "/v1/realtime")).resolves.toBe("tok-rt");
-    expect(tokenRequest(0).body).toEqual({ method: "GET", path: "/v1/realtime" });
+    expect(tokenRequest(0).body).toEqual({ method: "GET", path: "/v1/realtime", prefix: "/prefix" });
+  });
+
+  it("sends an empty prefix without a mount prefix", async () => {
+    stubWindow("/ui/");
+    fetchMock.mockResolvedValueOnce(tokenResponse("tok-rt"));
+    await expect(mintUIToken("GET", "/v1/realtime")).resolves.toBe("tok-rt");
+    expect(tokenRequest(0)).toEqual({ path: "/api/ui/token", body: { method: "GET", path: "/v1/realtime", prefix: "" } });
+  });
+});
+
+function noneSession(status: number): Response {
+  return new Response(null, { status, headers: { "X-Llama-Swap-UI-Auth": "none" } });
+}
+
+function withType(response: Response, props: { redirected?: boolean; type?: ResponseType }): Response {
+  for (const [key, value] of Object.entries(props)) Object.defineProperty(response, key, { value });
+  return response;
+}
+
+describe("expired proxy login in none mode", () => {
+  it.each([401, 403])("reloads the page when the session check gets %i", async (status) => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(noneSession(status));
+    await checkSession();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(Number(storage.get(reloadStampKey))).toBeGreaterThan(0);
+    expect(get(proxyLogin)).toBe("reloading");
+    expect(get(loginRequired)).toBe(false);
+    expect(uiAuthMode()).toBe("none");
+  });
+
+  it("reloads when the session check fails as a network or CORS error", async () => {
+    await enterNoneMode();
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(checkSession()).rejects.toThrow(TypeError);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(get(loginRequired)).toBe(false);
+  });
+
+  it.each([
+    ["redirected", { redirected: true }],
+    ["opaque redirect", { type: "opaqueredirect" as ResponseType }],
+    ["opaque", { type: "opaque" as ResponseType }],
+  ])("reloads when the session check gets a %s response", async (_, props) => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(withType(new Response("<html>login</html>", { status: 200 }), props));
+    await checkSession();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(uiAuthMode()).toBe("none");
+  });
+
+  it("reloads once for an API request whose session check fails, and never asks for a key", async () => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 })).mockResolvedValueOnce(noneSession(401));
+    const response = await apiFetch("/api/version");
+    expect(response.status).toBe(401);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(get(loginRequired)).toBe(false);
+  });
+
+  it("shows the proxy message instead of reloading again within the guard time", async () => {
+    await enterNoneMode();
+    storage.set(reloadStampKey, String(Date.now() - 5_000));
+    fetchMock.mockResolvedValueOnce(noneSession(401));
+    await checkSession();
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(proxyLogin)).toBe("stuck");
+    expect(get(loginRequired)).toBe(false);
+  });
+
+  it("reloads again once the guard time has passed", async () => {
+    await enterNoneMode();
+    storage.set(reloadStampKey, String(Date.now() - reloadGuardMs - 1));
+    fetchMock.mockResolvedValueOnce(noneSession(401));
+    await checkSession();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reload without sessionStorage, since the guard cannot work", async () => {
+    await enterNoneMode();
+    storageFails = true;
+    fetchMock.mockResolvedValueOnce(noneSession(401));
+    await checkSession();
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(proxyLogin)).toBe("stuck");
+  });
+
+  it("shows the proxy message on a fresh page that reloaded moments ago", async () => {
+    storage.set(reloadStampKey, String(Date.now() - 1_000));
+    expect(uiAuthMode()).toBe("");
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(checkSession()).rejects.toThrow(TypeError);
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(proxyLogin)).toBe("stuck");
+  });
+
+  it("keeps upstream behavior without the hook", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(checkSession()).rejects.toThrow(TypeError);
+    fetchMock.mockResolvedValueOnce(withType(new Response(null, { status: 204 }), { redirected: true }));
+    await checkSession();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await checkSession();
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(proxyLogin)).toBe("");
+    expect(get(loginRequired)).toBe(true);
+  });
+
+  it.each([
+    ["HTML", () => new Response("<html>login</html>", { status: 200, headers: { "Content-Type": "text/html" } })],
+    ["JSON without a token", () => new Response(JSON.stringify({ ok: true }), { status: 200 })],
+    ["a redirect", () => withType(tokenResponse("tok-1"), { redirected: true })],
+  ])("treats a token response with %s as a failed session", async (_, response) => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(response());
+
+    const result = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(result.status).toBe(401);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(get(loginRequired)).toBe(false);
+  });
+
+  it("returns a 401 from mintUIToken for a non-JSON 2xx, without throwing", async () => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(new Response("<html>login</html>", { status: 200 }));
+    const minted = await mintUIToken("GET", "/v1/realtime");
+    expect(minted).toBeInstanceOf(Response);
+    expect((minted as Response).status).toBe(401);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the proxy state when a session is accepted", async () => {
+    await enterNoneMode();
+    storage.set(reloadStampKey, String(Date.now()));
+    fetchMock.mockResolvedValueOnce(noneSession(401));
+    await checkSession();
+    expect(get(proxyLogin)).toBe("stuck");
+    acceptSession();
+    expect(get(proxyLogin)).toBe("");
+  });
+});
+
+describe("token route 404 after a config reload", () => {
+  it("checks the session and leaves none mode", async () => {
+    await enterNoneMode();
+    const missing = new Response("not found", { status: 404 });
+    fetchMock.mockResolvedValueOnce(missing).mockResolvedValueOnce(new Response(null, { status: 401 }));
+
+    await expect(apiFetch("/v1/chat/completions", { method: "POST", body: "{}" })).resolves.toBe(missing);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/prefix/api/ui/session");
+    expect(uiAuthMode()).toBe("");
+    expect(get(loginRequired)).toBe(true);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("checks the session for a realtime token too", async () => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 })).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const minted = await mintUIToken("GET", "/v1/realtime");
+    expect((minted as Response).status).toBe(404);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/prefix/api/ui/session");
+    expect(uiAuthMode()).toBe("");
+  });
+
+  it("does not check the session for a 404 from the model route", async () => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(tokenResponse("tok-1")).mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const response = await apiFetch("/upstream/gone/");
+    expect(response.status).toBe(404);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(uiAuthMode()).toBe("none");
   });
 });

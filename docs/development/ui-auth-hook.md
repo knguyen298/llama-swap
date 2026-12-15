@@ -415,6 +415,43 @@ configuration, every response to that call adds
 mode when the check fails. The UI stores the mode of each response. Without
 the header, the UI works as it does now.
 
+### Expired proxy login
+
+The proxy's login can end while the UI is open. The UI never shows the key
+form in `none` mode, because the key sign-in is off and its POST gets a
+404. In place of it, `checkSession` in `ui/src/lib/uiAuth.ts` reloads the
+page with `location.reload()`, so the browser goes through the proxy's login
+again. It does this in `none` mode when the session check:
+
+- gets a 401 or a 403 (the header says `none`),
+- fails as a network or CORS error, which is how a redirect to a login page
+  on another origin looks to `fetch`,
+- or gets an opaque or redirected response.
+
+A thrown or opaque check carries no header, so the UI uses the mode from
+the last check. After a reload that mode is gone. A reload stamp from the
+last 30 seconds then counts as `none` mode.
+
+Loop guard: the UI writes the reload time to `sessionStorage`. If a reload
+happened in the last 30 seconds, it does not reload. It shows "Could not
+reach the UI after logging in. Your proxy may be misconfigured." with a
+Reload button. If `sessionStorage` cannot be written, the guard cannot
+work, so the UI shows the message and does not reload. The `proxyLogin`
+store holds the state, and `SessionGate.svelte` shows a spinner while the
+page reloads, or the message.
+
+`mintUIToken` treats a token response that holds no token as a failed
+session and takes the same reload path. This covers a 2xx that is not JSON,
+such as a login page served as 200 HTML, JSON without a string `token`, and
+an opaque or redirected response. It returns a 401 response to its caller
+and does not throw. After the reload has started, `mintUIToken` sends no
+more requests, and `apiFetch` skips its retry and its session check.
+
+If the token route answers 404, a config reload removed the hook.
+`mintUIToken` then runs the session check. That check gets no mode header,
+so the UI leaves `none` mode. A 404 from a model route does not start the
+check.
+
 ### apiFetch
 
 The token logic goes into the existing `apiFetch` in `ui/src/lib/uiAuth.ts`.
@@ -438,7 +475,8 @@ No call site changes.
 
 The token logic sits in one exported function, `mintUIToken(method, path)`.
 `apiFetch` and the realtime page both call it. It returns the token, or the
-token route's response when that fails.
+token route's response when that fails. It sends the mount prefix from
+`mountPrefix()` in `ui/src/lib/apiPath.ts`, the value that `apiUrl` uses.
 
 The prefix list covers every model route that the UI calls: chat, messages,
 responses, rerank, speech, voices, transcription, image generation,
@@ -697,6 +735,19 @@ UI:
   body that cannot be sent twice.
 - The realtime page mints again and reconnects once after a socket closes
   before `open`.
+- The token request carries the mount prefix, or an empty prefix.
+- In `none` mode, a session check that gets 401 or 403, fails as a network
+  error, or gets an opaque or redirected response reloads the page once.
+  The key form never opens (`loginRequired` stays false). A second failure
+  within 30 seconds shows the message, and so does a page that cannot write
+  `sessionStorage`. Without the hook, none of this happens.
+- A token response that is HTML, JSON without a token, or redirected takes
+  the reload path and returns a 401 without throwing.
+- A 404 from the token route runs the session check and leaves `none` mode,
+  also for the realtime token. A 404 from a model route does not.
+
+The UI has no component test setup, so the tests check the stores in
+`uiAuth.ts`, not `SessionGate.svelte`.
 
 `make test-dev` must pass.
 
@@ -745,6 +796,11 @@ Run the same server behind a login proxy, with `mode: none`:
    the app opens.
 8. Open the in-flight list during a chat. The request shows
    `auth_subject: ui-token-` and 16 hex characters.
+9. Log out of the proxy in another tab, then use the UI. The page reloads
+   and the proxy asks for a login. No key form appears.
+10. Serve the UI under a mount prefix, such as `/llama-swap/ui/`. Open the
+    realtime page. The token cookie path is `/llama-swap/v1/realtime`, and
+    the socket opens.
 
 Then remove the hook. The UI shows the sign-in form. After a sign-in with an
 `operator`, `inference` and `model` key, steps 2 to 6 work as before.
