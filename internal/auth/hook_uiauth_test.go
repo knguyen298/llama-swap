@@ -112,13 +112,14 @@ func TestAuth_UIAuthTokenOnce(t *testing.T) {
 	settings.Models = []string{"m1"}
 	hooks, _ := uiAuthChain(t, settings)
 	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
-	assert.Equal(t, "ui-token-1", tok.Name)
+	assert.Regexp(t, `^ui-token-[0-9a-f]{16}$`, tok.Name)
+	assert.NotContains(t, tok.Name, tok.Value)
 
 	bearer := map[string]string{"Authorization": "Bearer " + tok.Value}
 	d, id := runHook(t, hooks[0], uiRequest(http.MethodPost, "/v1/chat/completions", bearer))
 	require.Equal(t, Allow, d)
 	assert.Equal(t, CredentialUIToken, id.Credential())
-	assert.Equal(t, "ui-token-1", id.Subject())
+	assert.Equal(t, tok.Name, id.Subject())
 	assert.True(t, id.Grants().Has(grant.Inference))
 	assert.True(t, id.Grants().Has(grant.Model("m1")))
 	assert.False(t, id.Grants().Has(grant.Model("m2")))
@@ -316,9 +317,53 @@ func TestAuth_UIAuthTableLimitAndExpiry(t *testing.T) {
 		mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
 	}
 	now = now.Add(UITokenTTL)
-	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
+	mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
 	assert.Len(t, h.tokens, 1, "a mint removes expired tokens")
-	assert.Equal(t, "ui-token-513", tok.Name)
+}
+
+func TestAuth_UIAuthTokenNames(t *testing.T) {
+	hooks, _ := uiAuthChain(t, noneMode())
+	seen := map[string]bool{}
+	for range 64 {
+		tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
+		assert.Regexp(t, `^ui-token-[0-9a-f]{16}$`, tok.Name)
+		assert.False(t, seen[tok.Name], "names do not repeat")
+		seen[tok.Name] = true
+	}
+}
+
+// The token can expire after take finds it and before allowToken checks it.
+// take prunes with the same clock, so only allowToken's own check catches it.
+func TestAuth_UIAuthTokenExpiresAfterTake(t *testing.T) {
+	hooks, h := uiAuthChain(t, noneMode())
+	start := time.Now()
+	h.now = func() time.Time { return start }
+	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
+
+	calls := 0
+	h.now = func() time.Time {
+		calls++
+		if calls == 1 {
+			return start // the prune in take
+		}
+		return start.Add(UITokenTTL)
+	}
+	d, id := runHook(t, hooks[0], uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok.Value}))
+	assert.Equal(t, 2, calls, "take and allowToken each read the clock once")
+	assert.Equal(t, Deny, d)
+	assert.Equal(t, CredentialNone, id.Credential())
+	assert.Empty(t, h.tokens)
+}
+
+func TestAuth_UIAuthTokenAsBasicPassword(t *testing.T) {
+	hooks, h := uiAuthChain(t, noneMode())
+	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
+	r := uiRequest(http.MethodPost, "/v1/chat/completions", sameOrigin)
+	r.SetBasicAuth("llama-swap", tok.Value)
+	d, _ := runHook(t, hooks[0], r)
+	assert.Equal(t, Deny, d)
+	assert.Equal(t, -1, runChain(t, hooks, r))
+	assert.Len(t, h.tokens, 1, "a Basic password is not looked up as a token")
 }
 
 func TestAuth_UIAuthMintRefusesOtherGrants(t *testing.T) {

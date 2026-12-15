@@ -498,8 +498,8 @@ http:
   `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
   `allow` fail with `cannot be used with allow`.
 
-Each new token is logged at info level with its name, such as
-`ui-token-41`. The in-flight list shows the same name as `auth_subject` on
+Each new token is logged at info level with a random name, such as
+`ui-token-3f9a1c2e7b04d851`. The in-flight list shows the same name as `auth_subject` on
 the request that the token opened.
 
 ## Keep the keys out of the file

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -42,7 +43,6 @@ type hookUIAuth struct {
 
 	mu     sync.Mutex
 	tokens map[[sha256.Size]byte]uiToken
-	count  uint64
 }
 
 // uiToken is one open token. The table is keyed by the token's SHA-256, so
@@ -170,6 +170,11 @@ func (h *hookUIAuth) mint(method, path string, access grant.Grant) (UIToken, err
 	raw := make([]byte, 32)
 	rand.Read(raw)
 	value := base64.RawURLEncoding.EncodeToString(raw)
+	// The name has its own random bytes, so a log line tells nothing about
+	// the token or how many tokens came before it.
+	nameBytes := make([]byte, 8)
+	rand.Read(nameBytes)
+	name := "ui-token-" + hex.EncodeToString(nameBytes)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -177,8 +182,6 @@ func (h *hookUIAuth) mint(method, path string, access grant.Grant) (UIToken, err
 	if len(h.tokens) >= uiTokenLimit {
 		return UIToken{}, ErrUITokensFull
 	}
-	h.count++
-	name := fmt.Sprintf("ui-token-%d", h.count)
 	h.tokens[sha256.Sum256([]byte(value))] = uiToken{
 		method:  method,
 		path:    path,
