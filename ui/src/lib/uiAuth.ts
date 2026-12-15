@@ -33,6 +33,12 @@ let recheck: Promise<void> | undefined;
 let authMode = "";
 const tokenPrefixes = ["/v1/", "/sdapi/", "/upstream/"];
 
+// Set when a session check in this page load sees the none mode header.
+// The login proxy can answer a later check with its own 401 or 403, which
+// has no header. The flag stays in memory, so after a reload a check
+// without the header shows the key form again.
+let noneModeSeen = false;
+
 export function uiAuthMode(): string {
   return authMode;
 }
@@ -141,8 +147,12 @@ export async function mintUIToken(method: string, path: string, signal?: AbortSi
   return (await readToken(response)) ?? proxyLoginFailure();
 }
 
+function isModelRoute(path: string): boolean {
+  return tokenPrefixes.some((prefix) => tokenBinding(path).startsWith(prefix));
+}
+
 function needsToken(path: string): boolean {
-  return authMode === "none" && tokenPrefixes.some((prefix) => tokenBinding(path).startsWith(prefix));
+  return authMode === "none" && isModelRoute(path);
 }
 
 // Bodies that fetch can send a second time.
@@ -191,8 +201,11 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
   } else {
     response = await fetchUI(path, init);
   }
-  if (typeof window !== "undefined" && revision === sessionRevision && isAuthRejection(response) &&
-    get(proxyLoginState) === "") {
+  // A redirect from a UI route means that the login proxy answered. A model
+  // route is left out: its token check gives a 401 for a used or late token.
+  const proxyAnswered = noneModeSeen && redirectedByProxy(response) && !isModelRoute(path);
+  if (typeof window !== "undefined" && revision === sessionRevision &&
+    (isAuthRejection(response) || proxyAnswered) && get(proxyLoginState) === "") {
     await recheckSession(init?.signal);
   }
   return response;
@@ -236,9 +249,10 @@ let renewedSessions = 0;
 /**
  * Probes the browser session and reads the uiAuth mode. With renew, the
  * server also extends the session; only someone using the UI should ask for
- * that. In none mode a check that fails with 401 or 403, or that the login
- * proxy redirected, reloads the page for the proxy login and never asks for
- * a key.
+ * that. After this page has seen none mode, a check that fails with 401 or
+ * 403 reloads the page for the proxy login and never asks for a key, with or
+ * without the mode header. In none mode, or soon after such a reload, a check
+ * that the login proxy redirected or that throws also reloads.
  */
 export async function checkSession(renew = false): Promise<Response> {
   const revision = sessionRevision;
@@ -273,7 +287,8 @@ export async function checkSession(renew = false): Promise<Response> {
   if (response.ok || isAuthRejection(response)) {
     authMode = response.headers.get(modeHeader) === "none" ? "none" : "";
   }
-  if (authMode === "none" && isAuthRejection(response)) {
+  if (response.headers.get(modeHeader) === "none") noneModeSeen = true;
+  if (noneModeSeen && isAuthRejection(response)) {
     reloadForProxyLogin();
     return response;
   }

@@ -196,8 +196,9 @@ auth:
   on llama-swap's origin, so they also get `operator`.
 - `models` lists the model patterns for tokens and the upstream app pages.
   It uses the same pattern rules as the `model` grant. The default `**`
-  includes peer models. `Validate()` refuses an empty entry, and an empty
-  list (`models: []`), which could read as "no models" or "every model".
+  includes peer models. `Validate()` refuses an empty entry. It also refuses
+  an empty list (`models: []`), because a reader can take it as "no models"
+  or as "every model".
   The hook constructor parses each pattern with `internal/auth/grant`,
   because `config` imports nothing from `auth`.
 - The list can hold at most one `uiAuth` hook, in any position.
@@ -306,8 +307,8 @@ A token lets one Playground or Help request pass the inference check.
    is `Secure` over HTTPS. `Secure` comes from `uiCookieScope`, the same
    code that `issueUISession` uses.
    - The session cookie still takes its prefix from the `Referer`. The
-     server issues it only without the hook, so changing it would change
-     the no-hook path.
+     server issues it only without the hook. A change to it changes the
+     no-hook path.
 6. The server adds the route only for a configuration with a `uiAuth` hook.
    Upstream adds `/api/mcp` only for a configuration with the help agent on.
    This route follows the same practice. `TestServer_RouteAccess` lists it.
@@ -397,10 +398,10 @@ After a hook allows a request with `CredentialUIToken`, the middleware also
 removes `Authorization` from the handler's copy. Captures already redact
 `Authorization` and `Cookie`.
 
-Only `Cookie` and the token's `Authorization` are removed. Identity headers
-that the login proxy adds, such as `Remote-User`, `Cf-Access-Jwt-Assertion`
-or `X-Forwarded-Access-Token`, still reach local model servers, peers and
-upstream apps, as in upstream. Captures record them too. An admin who does
+Only `Cookie` and the token's `Authorization` are removed. The login proxy
+adds identity headers, such as `Remote-User`, `Cf-Access-Jwt-Assertion` or
+`X-Forwarded-Access-Token`. These still reach local model servers, peers
+and upstream apps, as in upstream. Captures record them too. An admin who does
 not want model servers to see them removes them in the proxy.
 
 Upstream apps that depend on their own cookies do not work with the hook in
@@ -423,46 +424,67 @@ token route. All listeners keep one hook chain.
 
 The UI calls `GET /api/ui/session` at startup. With a `uiAuth` hook in the
 configuration, every response to that call adds
-`X-Llama-Swap-UI-Auth: none`, also a 401 or a 403. The UI therefore knows the
-mode when the check fails. The UI stores the mode of each response. Without
-the header, the UI works as it does now.
+`X-Llama-Swap-UI-Auth: none`, also a 401 or a 403. If the check fails, the
+UI therefore still knows the mode. The UI stores the mode of each response.
+Without the header, the UI works as it does now.
 
 ### Expired proxy login
 
-The proxy's login can end while the UI is open. The UI never shows the key
-form in `none` mode, because the key sign-in is off and its POST gets a
-404. In place of it, `checkSession` in `ui/src/lib/uiAuth.ts` reloads the
-page with `location.reload()`, so the browser goes through the proxy's login
-again. It does this in `none` mode when the session check:
+The proxy's login can end while the UI is open. In `none` mode the key
+sign-in is off, and its POST gets a 404. So the UI never shows the key form
+in `none` mode. In place of it, `checkSession` in `ui/src/lib/uiAuth.ts`
+reloads the page with `location.reload()`, so the browser goes through the
+proxy's login again. In `none` mode, it reloads for a session check that:
 
-- gets a 401 or a 403 (the header says `none`),
+- gets a 401 or a 403,
 - fails as a network or CORS error, which is how a redirect to a login page
   on another origin looks to `fetch`,
 - or gets an opaque or redirected response.
+
+The login proxy can answer the session check with its own 401 or 403. That
+answer has no mode header. So the UI keeps a flag in memory. A session
+check that sees `X-Llama-Swap-UI-Auth: none` sets the flag. While the flag
+is set, every 401 or 403 from the session check takes the reload path, with
+or without the header. The flag is not in `sessionStorage`, so a reload
+clears it. On a fresh page, a 401 or 403 without the header shows the key
+form, as it does without the hook.
 
 A thrown or opaque check carries no header, so the UI uses the mode from
 the last check. After a reload that mode is gone. A reload stamp from the
 last 30 seconds then counts as `none` mode.
 
 Loop guard: the UI writes the reload time to `sessionStorage`. If a reload
-happened in the last 30 seconds, it does not reload. It shows "Could not
-reach the UI after logging in. Your proxy may be misconfigured." with a
-Reload button. If `sessionStorage` cannot be written, the guard cannot
+happened in the last 30 seconds, it does not reload. It shows the message
+`Could not reach the UI after logging in. Your proxy may be misconfigured.`
+with a Reload button. If `sessionStorage` cannot be written, the guard cannot
 work, so the UI shows the message and does not reload. The `proxyLogin`
 store holds the state, and `SessionGate.svelte` shows a spinner while the
 page reloads, or the message.
 
-`mintUIToken` treats a token response that holds no token as a failed
-session and takes the same reload path. This covers a 2xx that is not JSON,
-such as a login page served as 200 HTML, JSON without a string `token`, and
-an opaque or redirected response. It returns a 401 response to its caller
-and does not throw. After the reload has started, `mintUIToken` sends no
-more requests, and `apiFetch` skips its retry and its session check.
+A request that gets a 401 or a 403 makes `apiFetch` start a session check,
+as it does without the hook. While the flag is set, an opaque or redirected
+response from a UI route also starts the check. A UI route is any path
+outside `/v1/`, `/sdapi/` and `/upstream/`. The session check then decides
+whether to reload. A model route is different. Its request carries a
+one-use token, and a used or late token also gets a 401. So `apiFetch`
+never reloads for a model route. It retries once and then runs the session
+check, as step 5 of "apiFetch" describes. A redirect from a model route
+does not start the check.
 
-If the token route answers 404, a config reload removed the hook.
+`mintUIToken` treats a token response that holds no token as a failed
+session and takes the same reload path. This covers three cases. The first
+is a 2xx that is not JSON, such as a login page served as 200 HTML. The
+second is JSON without a string `token`. The third is an opaque or
+redirected response. `mintUIToken` returns a 401 response to its caller and
+does not throw. After the reload starts, `mintUIToken` sends no more
+requests, and `apiFetch` skips its retry and its session check.
+
+If the token route answers 404, a configuration reload removed the hook.
 `mintUIToken` then runs the session check. That check gets no mode header,
-so the UI leaves `none` mode. A 404 from a model route does not start the
-check.
+so the UI leaves `none` mode. The flag is still set, so a 401 or 403 from
+the check reloads the page once. The fresh page has no flag, and its check
+shows the key form. If the loop guard stops the reload, the Reload button
+leads to the key form. A 404 from a model route does not start the check.
 
 ### apiFetch
 
@@ -486,10 +508,13 @@ No call site changes.
 6. The retry runs only for a body that can be sent twice: no body, a string,
    `FormData`, `Blob` or `URLSearchParams`. The UI sends JSON strings and
    `FormData` today.
+7. While the flag from "Expired proxy login" is set, an opaque or
+   redirected response from a UI route also runs `recheckSession`. A
+   response from a model route does not.
 
 The token logic sits in one exported function, `mintUIToken(method, path)`.
-`apiFetch` and the realtime page both call it. It returns the token, or the
-token route's response when that fails. It sends the mount prefix from
+`apiFetch` and the realtime page both call it. It returns the token. If the
+token route fails, it returns that route's response. It sends the mount prefix from
 `mountPrefix()` in `ui/src/lib/apiPath.ts`, the value that `apiUrl` uses.
 
 The prefix list covers every model route that the UI calls: chat, messages,
@@ -616,9 +641,11 @@ The `mode` setting leaves room for other ways to know the user:
 | Token logic in `apiFetch` | No call site changes, and no new call can miss the token. |
 | Upstream app pages off by default | They give model access with no token. The admin turns them on with `upstreamApps`. |
 | Script routes unchanged for non-browser clients | They keep upstream's behavior. |
-| Reload on a failed session check in `none` mode | The key sign-in is off, so the key form cannot help. A reload sends the browser through the proxy's login. The 30-second guard stops a loop when the proxy is misconfigured. |
-| Mode header on every session response with the hook | The UI must know the mode when the check fails, or it shows the key form. |
-| Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` would go with every request. |
+| Reload on a failed session check in `none` mode | The key sign-in is off, so the key form cannot help. A reload sends the browser through the proxy's login. If the proxy is misconfigured, the 30-second guard stops a loop. |
+| Mode header on every session response with the hook | If the check fails, the UI still needs the mode. Without it, the UI shows the key form. |
+| A 401 or 403 without the header reloads after this page saw `none` | The login proxy answers with its own 401 or 403, and that answer has no mode header. The flag stays in memory only. After a reload, a check without the header shows the key form, so a removed hook still leads to the key form. |
+| A redirect from a UI route starts a session check after `none` | A login proxy can redirect any request, not only the session check. The session check then decides. Model routes are left out, because a used or late token also gets a 401. |
+| Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` goes with every request. |
 | Random token names | A counter shows how many tokens the server made. |
 | No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens exist to keep closed. |
 
@@ -719,10 +746,13 @@ auth:
 - Constructor and `Validate` errors: an unknown mode, an empty or bad
   pattern.
 
-`internal/config`: `settings` decode and errors, two `uiAuth` hooks refused,
-`uiAuth` with `allow` refused (both also across `-config-dir` files),
-`uiAuth` with `tailcat.admin: true` refused, schema cases in
-`TestConfig_SchemaChecksAuthHooks`.
+`internal/config`:
+
+- `settings` decode and errors.
+- Two `uiAuth` hooks refused, and `uiAuth` with `allow` refused. Both also
+  across `-config-dir` files.
+- `uiAuth` with `tailcat.admin: true` refused.
+- Schema cases in `TestConfig_SchemaChecksAuthHooks`.
 
 `internal/server`:
 
@@ -737,9 +767,10 @@ auth:
   `/v1/realtime` with an empty prefix, whatever the `Referer` says.
 - A token sent as a Basic password gets a 401.
 - A token request reaches a test model server without `Authorization` or
-  `Cookie`. Through a real peer hop (`router.NewPeer` and a test peer
-  server), it arrives without `Authorization`, `X-API-Key`, `Cookie` or
-  `Origin`, and with `Remote-User`.
+  `Cookie`. The test also sends it through a real peer hop, with
+  `router.NewPeer` and a test peer server. It arrives without
+  `Authorization`, `X-API-Key`, `Cookie` or `Origin`, and with
+  `Remote-User`.
 - Over a real WebSocket handshake (`httptest.NewServer` and
   `github.com/coder/websocket`), the realtime token cookie opens one
   connection. A second handshake with the same cookie gets a 403. A
@@ -750,7 +781,7 @@ auth:
   model. Model routes still answer 403.
 - A token for a model outside `models` gets a 403, also for a peer model
   and a Load token.
-- After a config reload (a new chain), open tokens and the realtime cookie
+- After a configuration reload (a new chain), open tokens and the realtime cookie
   no longer work.
 - `GET /api/ui/session` sends `X-Llama-Swap-UI-Auth: none` with the hook,
   also on a 401. Without the hook it never sends the header, also not on a
@@ -786,14 +817,28 @@ UI:
   The key form never opens (`loginRequired` stays false). A second failure
   within 30 seconds shows the message, and so does a page that cannot write
   `sessionStorage`. Without the hook, none of this happens.
+- After this page saw `none` mode, a 401 or 403 without the header from the
+  session check reloads the page. On a fresh page, the same answer shows the
+  key form, also after an earlier module instance saw `none` mode.
+- After `none` mode, a 401 from a UI route starts the session check, and a
+  401 from that check reloads. An opaque or redirected response from a UI
+  route also starts the check. Without `none` mode, a redirect does not.
+- A 401 from a model request with a token does not reload. A redirect from a
+  model route does not start the check.
+- The loop guard stops a second reload within 30 seconds, also on a fresh
+  page that sees `none` mode again.
 - A token response that is HTML, JSON without a token, or redirected takes
   the reload path and returns a 401 without throwing.
 - A 404 from the token route runs the session check and leaves `none` mode,
-  also for the realtime token. A 404 from a model route does not.
+  also for the realtime token. In the first case the check gets a 401, so
+  the page reloads once, and the fresh page then shows the key form. A 404
+  from a model route does not start the check.
 - `loadModel` keeps `/` in a model ID and encodes a space as `%20`.
 
 No test renders `SessionGate.svelte`. The one Playwright spec covers the
-chat message only, so these tests check the stores in `uiAuth.ts`.
+chat message only, so these tests check the stores in `uiAuth.ts`. Each
+test loads a new instance of the `uiAuth.ts` module, which stands for a
+fresh page.
 
 `make test-dev` must pass.
 
@@ -850,11 +895,22 @@ Run the same server behind a login proxy, with `mode: none`:
    `auth_subject: ui-token-` and 16 hex characters.
 9. Log out of the proxy in another tab, then use the UI. The page reloads
    and the proxy asks for a login. No key form appears.
-10. Serve the UI under a mount prefix, such as `/llama-swap/ui/`. Open the
+10. Set the proxy to answer a request without a login with its own 401 or
+    403, not a redirect. Repeat step 9. The page reloads, and no key form
+    appears.
+11. Set the proxy to redirect to a login page on the same origin. Log out
+    in another tab, then open the Activity page. The UI checks the session
+    and reloads.
+12. Open the UI. Then set the proxy to let `/ui/` through, but to redirect
+    `/api/` to a login page on the same origin. Open the Activity page.
+    The page reloads once. Then it shows the message
+    `Could not reach the UI after logging in.` with a Reload button.
+13. Serve the UI under a mount prefix, such as `/llama-swap/ui/`. Open the
     realtime page. The token cookie path is `/llama-swap/v1/realtime`, and
     the socket opens.
 
-Then remove the hook. The UI shows the sign-in form. After a sign-in with an
+Then remove the hook while the UI is open, and send a chat. The page
+reloads once and then shows the sign-in form. After a sign-in with an
 `operator`, `inference` and `model` key, steps 2 to 6 work as before.
 
 ### Tests through the proxy
