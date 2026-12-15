@@ -38,8 +38,10 @@ var uiSessionCipher = sync.OnceValue(func() cipher.AEAD {
 })
 
 // newUISessionHandler serves the UI's session check and key sign-in. With a
-// uiAuth hook (tokens not nil), the sign-in is off, and a check that the
-// hook allowed as a UI request reports the hook's mode in uiAuthModeHeader.
+// uiAuth hook (tokens not nil), the sign-in is off, and every check reports
+// the hook's mode in uiAuthModeHeader. A failed check reports it too, so the
+// UI sends the browser back through the login proxy and never shows the key
+// form.
 func newUISessionHandler(authMW chain.Middleware, tokens *auth.UITokenTable) http.Handler {
 	var signIn http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "not found: the key sign-in is off while the uiAuth hook is set")
@@ -51,9 +53,6 @@ func newUISessionHandler(authMW chain.Middleware, tokens *auth.UITokenTable) htt
 		}, authMW(http.HandlerFunc(issueUISession)))
 	}
 	check := authMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if id := auth.FromRequest(r); tokens != nil && id != nil && id.Credential() == auth.CredentialUI {
-			w.Header().Set(uiAuthModeHeader, tokens.Mode())
-		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +63,9 @@ func newUISessionHandler(authMW chain.Middleware, tokens *auth.UITokenTable) htt
 			probe := r.Clone(r.Context())
 			probe.Header.Del("Authorization")
 			probe.Header.Del("X-API-Key")
+			if tokens != nil {
+				w.Header().Set(uiAuthModeHeader, tokens.Mode())
+			}
 			check.ServeHTTP(w, probe)
 		case http.MethodPost:
 			signIn.ServeHTTP(w, r)
@@ -111,7 +113,9 @@ func issueUISession(w http.ResponseWriter, r *http.Request) {
 }
 
 // uiCookieScope returns the mount prefix of the UI page that sent r, read
-// from its Referer, and whether a cookie for it must be Secure.
+// from its Referer, and whether a cookie for it must be Secure. The session
+// cookie uses both. The realtime token cookie uses only secure; its prefix
+// comes from the token request (see validUIPrefix).
 func uiCookieScope(r *http.Request) (prefix string, secure bool) {
 	ref, _ := url.Parse(r.Referer())
 	if ref != nil {
