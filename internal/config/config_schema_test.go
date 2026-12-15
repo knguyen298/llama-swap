@@ -151,6 +151,7 @@ func TestConfig_SchemaChecksAuthHooks(t *testing.T) {
 		`"auth":[{"use":"authFile","settings":{"path":"/etc/llama-swap/auth.yaml"}},{"use":"apiKeys","settings":{"keys":["k1"]}}]`,
 		`"auth":[{"use":"uiAuth","settings":{"mode":"none"}},{"use":"apiKeys","settings":{"keys":["k1"]}}]`,
 		`"auth":[{"use":"uiAuth","settings":{"mode":"none","upstreamApps":true,"models":["local/*","**"]}}]`,
+		`"auth":[{"use":"apiKeys","settings":{"keys":["k1"]}},{"use":"allow"}]`,
 	} {
 		if err := validate(ok); err != nil {
 			t.Errorf("%s: unexpected error: %v", ok, err)
@@ -181,6 +182,8 @@ func TestConfig_SchemaChecksAuthHooks(t *testing.T) {
 		`"auth":[{"use":"uiAuth","settings":{"mode":"none","models":[" "]}}]`,
 		`"auth":[{"use":"uiAuth","settings":{"mode":"none","upstreamApps":"yes"}}]`,
 		`"auth":[{"use":"uiAuth","settings":{"mode":"none","keys":["k"]}}]`,
+		`"auth":[{"use":"uiAuth","settings":{"mode":"none"}},{"use":"allow"}]`,
+		`"auth":[{"use":"uiAuth","settings":{"mode":"none"}},{"use":"apiKeys","settings":{"keys":["k1"]}},{"use":"allow"}]`,
 	} {
 		if err := validate(bad); err == nil {
 			t.Errorf("%s: expected a validation error", bad)

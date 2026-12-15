@@ -195,9 +195,11 @@ auth:
   list (`models: []`), which could read as "no models" or "every model".
   The hook constructor parses each pattern with `internal/auth/grant`,
   because `config` imports nothing from `auth`.
-- The list can hold at most one `uiAuth` hook, in any position before
-  `allow`. With `-config-dir`, the files join in name order, and the rule
-  applies to the joined list.
+- The list can hold at most one `uiAuth` hook, in any position.
+  Configuration load refuses a list with both `uiAuth` and `allow`, because
+  `allow` opens the model routes to keyless requests. With `-config-dir`,
+  the files join in name order, and both rules apply to the joined list.
+  The schema checks the `allow` rule in one file.
 
 ## How the hook decides
 
@@ -579,7 +581,8 @@ decision:
 - `auth.UITokens(hooks)`: finds the `uiAuth` hook through the unexported
   `namedHook` wrapper. The token route uses it to make tokens and to read
   the mode. It is a new exported path into one hook's state.
-- `validateAuthHooks`: the "at most one `uiAuth`" rule.
+- `validateAuthHooks`: the "at most one `uiAuth`" rule and the "no
+  `allow` with `uiAuth`" rule.
 - The token route and the `X-Llama-Swap-UI-Auth` header on the session
   check.
 - The session cookie rule and the removal of `Authorization` and `Cookie`
@@ -638,9 +641,9 @@ auth:
 - Constructor and `Validate` errors: an unknown mode, an empty or bad
   pattern.
 
-`internal/config`: `settings` decode and errors, two `uiAuth` hooks refused
-(also across `-config-dir` files), `uiAuth` with `tailcat.admin: true`
-refused, schema cases in
+`internal/config`: `settings` decode and errors, two `uiAuth` hooks refused,
+`uiAuth` with `allow` refused (both also across `-config-dir` files),
+`uiAuth` with `tailcat.admin: true` refused, schema cases in
 `TestConfig_SchemaChecksAuthHooks`.
 
 `internal/server`:
