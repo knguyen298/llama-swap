@@ -4,7 +4,7 @@ summary: Require API keys with apiKeys or an auth hook chain, limit keys with au
 category: guides
 tags: [security, api-keys, auth, authfile, grants, roles, secrets, env, rate-limit, users, permissions, access-control, hash, sha256, uiauth, web-ui, reverse-proxy, authelia, traefik, login]
 config_keys: [apiKeys, auth, macros, peers.*.apiKey, models.*.env]
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # API keys and keeping secrets out of your config
