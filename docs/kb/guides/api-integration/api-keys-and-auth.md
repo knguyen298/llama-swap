@@ -252,7 +252,12 @@ What changes with the hook:
 - API keys work as before. A wrong key still gets a `401`.
 - The key sign-in is off: `POST /api/ui/session` answers `404`, and an old
   session cookie is ignored.
-- No cookie reaches a model server, a peer or an upstream app.
+- No cookie reaches a model server, a peer or an upstream app. Only
+  `Cookie` and the token's `Authorization` are removed. Identity headers
+  that the proxy adds, such as `Remote-User`, `Cf-Access-Jwt-Assertion` or
+  `X-Forwarded-Access-Token`, still reach local model servers, as they do
+  without the hook. Remove them in the proxy if a model server should not
+  see them.
 - `upstreamApps: true` opens `/upstream/<model>/`, `/comfyui/` and
   `/audiocpp/` to the web UI. These pages then get model access without a
   token. Upstream apps that need their own cookies do not work.
@@ -298,7 +303,10 @@ http:
 ### What goes wrong
 
 - **llama-swap is reachable without the proxy.** Anyone who can reach it
-  can fake the browser headers and get `operator`, then make tokens.
+  can fake the browser headers and get `operator`, then make tokens. This
+  includes a web page in a browser that can reach llama-swap directly, for
+  example on the same network: the hook does not check `Host`, so DNS
+  rebinding makes the page's requests same-origin.
 - **A proxy that logs users in with HTTP Basic, or adds a Bearer header.**
   The web UI's requests then carry a key, and the hook leaves them to the
   key hooks, which refuse them. Use a cookie-based login.

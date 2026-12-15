@@ -322,12 +322,18 @@ func TestServer_UITokenRequest(t *testing.T) {
 		t.Run(model, func(t *testing.T) {
 			got = nil
 			token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
-			req := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"` + model + `"}`, headers: bearer(token), cookies: []*http.Cookie{proxyCookie}}
+			headers := bearer(token)
+			headers["Remote-User"] = "alice"
+			headers["Cf-Access-Jwt-Assertion"] = "jwt"
+			req := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"` + model + `"}`, headers: headers, cookies: []*http.Cookie{proxyCookie}}
 			w := req.serve(s)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			require.NotNil(t, got)
 			assert.Empty(t, got.Values("Authorization"))
 			assert.Empty(t, got.Values("Cookie"))
+			// As in upstream, identity headers from the login proxy pass.
+			assert.Equal(t, "alice", got.Get("Remote-User"))
+			assert.Equal(t, "jwt", got.Get("Cf-Access-Jwt-Assertion"))
 
 			w = req.serve(s)
 			assert.Equal(t, http.StatusUnauthorized, w.Code, "second use")
