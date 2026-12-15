@@ -940,3 +940,88 @@ describe("token route 404 after a config reload", () => {
     expect(uiAuthMode()).toBe("none");
   });
 });
+
+function sessionCalls(): number {
+  return fetchMock.mock.calls.filter(([path]) => String(path).endsWith("/api/ui/session")).length;
+}
+
+describe("a thrown request after none mode", () => {
+  it("checks the session after a thrown UI request, reloads, and rethrows the error", async () => {
+    await enterNoneMode();
+    const error = new TypeError("Failed to fetch");
+    fetchMock.mockRejectedValueOnce(error).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    await expect(apiFetch("/api/version")).rejects.toBe(error);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/prefix/api/ui/session");
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(get(loginRequired)).toBe(false);
+  });
+
+  it("does not reload when the session check passes", async () => {
+    await enterNoneMode();
+    const error = new TypeError("Failed to fetch");
+    fetchMock.mockRejectedValueOnce(error).mockResolvedValueOnce(noneSession(204));
+    await expect(apiFetch("/api/version")).rejects.toBe(error);
+    expect(sessionCalls()).toBe(1);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("does not check the session after a thrown model request", async () => {
+    await enterNoneMode();
+    fetchMock.mockResolvedValueOnce(tokenResponse("tok-1")).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(apiFetch("/v1/chat/completions", { method: "POST", body: "{}" })).rejects.toThrow(TypeError);
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(apiFetch("/upstream/m1/")).rejects.toThrow(TypeError);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sessionCalls()).toBe(0);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("does not check the session after the caller aborts", async () => {
+    await enterNoneMode();
+    const controller = new AbortController();
+    controller.abort();
+    fetchMock.mockRejectedValueOnce(controller.signal.reason);
+    await expect(apiFetch("/api/version", { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    fetchMock.mockRejectedValueOnce(new DOMException("aborted", "AbortError"));
+    await expect(apiFetch("/api/version")).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("does not check the session without none mode", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(apiFetch("/api/version")).rejects.toThrow(TypeError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(proxyLogin)).toBe("");
+  });
+
+  it("starts one session check for two failures at the same time", async () => {
+    await enterNoneMode();
+    let finishCheck!: (response: Response) => void;
+    const check = new Promise<Response>((resolve) => { finishCheck = resolve; });
+    fetchMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockReturnValueOnce(check);
+
+    const first = expect(apiFetch("/api/version")).rejects.toThrow(TypeError);
+    const second = expect(apiFetch("/api/events")).rejects.toThrow(TypeError);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    finishCheck(new Response(null, { status: 401 }));
+    await Promise.all([first, second]);
+    expect(sessionCalls()).toBe(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the proxy message instead of a second reload within the guard time", async () => {
+    await enterNoneMode();
+    storage.set(reloadStampKey, String(Date.now() - 5_000));
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch")).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(apiFetch("/api/version")).rejects.toThrow(TypeError);
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(proxyLogin)).toBe("stuck");
+  });
+});

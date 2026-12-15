@@ -187,28 +187,65 @@ function fetchUI(path: string, init?: RequestInit): Promise<Response> {
   return fetch(apiUrl(path), { ...init, headers });
 }
 
-export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+function isAbort(error: unknown, signal?: AbortSignal | null): boolean {
+  return signal?.aborted === true || (error instanceof Error && error.name === "AbortError");
+}
+
+export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  return fetchAndCheck(path, init, true);
+}
+
+/**
+ * apiFetch for a stream that retries by itself. After this page has seen
+ * none mode, it starts no session check. The stream calls
+ * checkProxyLogin once per failure burst in place of one check per retry.
+ */
+export function streamFetch(path: string, init?: RequestInit): Promise<Response> {
+  return fetchAndCheck(path, init, false);
+}
+
+async function fetchAndCheck(path: string, init: RequestInit | undefined, checkEach: boolean): Promise<Response> {
   const revision = sessionRevision;
+  const proxyChecks = checkEach || !noneModeSeen;
   let response: Response;
-  if (needsToken(path)) {
-    response = await fetchWithToken(path, init);
-    // A token can expire while the browser holds the request in its queue,
-    // and a config reload drops every open token.
-    if (response.status === 401 && canResend(init?.body) && get(proxyLoginState) === "") {
-      await response.body?.cancel();
+  try {
+    if (needsToken(path)) {
       response = await fetchWithToken(path, init);
+      // A token can expire while the browser holds the request in its queue,
+      // and a config reload drops every open token.
+      if (response.status === 401 && canResend(init?.body) && get(proxyLoginState) === "") {
+        await response.body?.cancel();
+        response = await fetchWithToken(path, init);
+      }
+    } else {
+      response = await fetchUI(path, init);
     }
-  } else {
-    response = await fetchUI(path, init);
+  } catch (error) {
+    // A login proxy that redirects to another origin makes fetch throw a
+    // CORS error. The caller still gets the error.
+    if (proxyChecks && revision === sessionRevision && !isModelRoute(path) && !isAbort(error, init?.signal)) {
+      await checkProxyLogin();
+    }
+    throw error;
   }
   // A redirect from a UI route means that the login proxy answered. A model
   // route is left out: its token check gives a 401 for a used or late token.
   const proxyAnswered = noneModeSeen && redirectedByProxy(response) && !isModelRoute(path);
-  if (typeof window !== "undefined" && revision === sessionRevision &&
+  if (proxyChecks && typeof window !== "undefined" && revision === sessionRevision &&
     (isAuthRejection(response) || proxyAnswered) && get(proxyLoginState) === "") {
     await recheckSession(init?.signal);
   }
   return response;
+}
+
+/**
+ * Starts a session check after a failed UI request, or joins the one that
+ * runs. It does nothing unless this page has seen none mode, so the check
+ * can only lead to a reload for the proxy login.
+ */
+export async function checkProxyLogin(): Promise<void> {
+  if (typeof window === "undefined" || !noneModeSeen || get(proxyLoginState) !== "") return;
+  await recheckSession();
 }
 
 async function recheckSession(signal?: AbortSignal | null): Promise<void> {
