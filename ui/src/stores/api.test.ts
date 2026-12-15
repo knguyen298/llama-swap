@@ -11,6 +11,7 @@ import {
   handleAPIEventMessage,
   hasListedModels,
   inFlightRequests,
+  loadModel,
   inferencePaused,
   inflightRequestEntries,
   models,
@@ -424,5 +425,20 @@ describe("api store event handling", () => {
     await first;
 
     await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("loadModel", () => {
+  it.each([
+    ["gpu-box/qwen-7b", "/upstream/gpu-box/qwen-7b/"],
+    ["my model", "/upstream/my%20model/"],
+    ["org/my model:q4", "/upstream/org/my%20model%3Aq4/"],
+  ])("encodes each part of %s on its own", async (model, path) => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal("fetch", mockFetch);
+    await loadModel(model);
+    const url = String(mockFetch.mock.calls[0]?.[0]);
+    expect(url.split("?")[0]).toBe(path);
+    expect(url).toMatch(/\?_=\d+$/);
   });
 });

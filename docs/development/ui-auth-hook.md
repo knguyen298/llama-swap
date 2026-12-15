@@ -322,8 +322,9 @@ A token is bound to one method and one path:
   `r.URL.EscapedPath()`. Both must match exactly.
 - Exact binding keeps a Load token from opening any other upstream path. It
   also keeps an inference token to the one route that the UI asked for.
-- `loadModel` in `ui/src/stores/api.ts` encodes the model ID with
-  `encodeURIComponent`, as `modelUtils.ts` already does.
+- `loadModel` in `ui/src/stores/api.ts` encodes each `/`-separated part of
+  the model ID with `encodeURIComponent`. A `/` in the ID stays a path
+  separator, as in upstream, and a space becomes `%20`.
 - A token is not bound to one model. The `model` grant matches the model ID
   after aliases, profiles and selectors resolve it, and that happens after
   auth. So a token carries the `models` patterns.
@@ -745,6 +746,7 @@ UI:
   the reload path and returns a 401 without throwing.
 - A 404 from the token route runs the session check and leaves `none` mode,
   also for the realtime token. A 404 from a model route does not.
+- `loadModel` keeps `/` in a model ID and encodes a space as `%20`.
 
 The UI has no component test setup, so the tests check the stores in
 `uiAuth.ts`, not `SessionGate.svelte`.
