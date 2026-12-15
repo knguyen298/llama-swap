@@ -189,7 +189,8 @@ code.
   Expired tokens are removed on each mint and lookup. A reload builds a new
   hook, so open tokens stop working.
 - A token carries `inference` or `upstream`, the hook's `models` patterns,
-  `CredentialUIToken`, and a counter name (`ui-token-<n>`) as the subject.
+  `CredentialUIToken`, and a random name (`ui-token-` and 16 hex
+  characters from 8 bytes of `crypto/rand`) as the subject.
 - Outside the hook, because a hook only returns a decision:
   - `routes()` calls `auth.UITokens(s.authHooks)`. When it is not nil, it
     runs the chain with `acceptSession` false, registers

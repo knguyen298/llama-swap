@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -261,7 +262,7 @@ func TestServer_UITokenLogged(t *testing.T) {
 	s, _, _ := uiAuthServer(t, uiAuthTestConfig)
 	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
 	logs := string(s.logs.ProxyLogs.GetHistory())
-	assert.Contains(t, logs, "ui token ui-token-1 made for POST /v1/chat/completions from 192.0.2.1")
+	assert.Regexp(t, `ui token ui-token-[0-9a-f]{16} made for POST /v1/chat/completions from 192\.0\.2\.1`, logs)
 	assert.NotContains(t, logs, token)
 }
 
@@ -367,9 +368,11 @@ func TestServer_UITokenInflightSubject(t *testing.T) {
 	}
 
 	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
+	name := regexp.MustCompile(`ui token (ui-token-[0-9a-f]{16}) made`).FindStringSubmatch(string(s.logs.ProxyLogs.GetHistory()))
+	require.Len(t, name, 2)
 	w := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer(token)}.serve(s)
 	require.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "ui-token-1", metadata["auth_subject"])
+	assert.Equal(t, name[1], metadata["auth_subject"], "the in-flight entry shows the logged name")
 
 	w = uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer("sk-good")}.serve(s)
 	require.Equal(t, http.StatusOK, w.Code)

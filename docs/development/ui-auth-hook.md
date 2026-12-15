@@ -339,10 +339,11 @@ A token is bound to one method and one path:
 
 ### Log name
 
-Each token gets a counter name, such as `ui-token-41`. The token route logs
-each new token at info level with its name, method, path and client
-address, for example
-`ui token ui-token-41 made for POST /v1/chat/completions from 192.0.2.7`.
+Each token gets a random name, such as `ui-token-3f9a1c2e7b04d851`: 16 hex
+characters from 8 bytes of `crypto/rand`, made apart from the token. The
+token route logs each new token at info level with its name, method, path
+and client address, for example
+`ui token ui-token-3f9a1c2e7b04d851 made for POST /v1/chat/completions from 192.0.2.7`.
 The address is the one the access log shows. The hook sets the name as the identity's subject. Upstream writes the subject only to the auth debug
 log. So `inflightTracker.Add` copies the subject into the entry's
 `Metadata` as `auth_subject`, but only for `CredentialUIToken`. Each
@@ -350,6 +351,7 @@ in-flight request then shows which token opened it. Other hooks keep their
 current behavior.
 
 - The name never comes from the token, so logs leak no part of a token.
+  It is not a counter, so logs do not show how many tokens the server made.
 - The server sets the name after it finds the token. A client cannot set it.
 
 The in-flight ID comes from the counter `nextID` in `inflightTracker.Add`.
@@ -729,7 +731,7 @@ Run the same server behind a login proxy, with `mode: none`:
 7. Open an upstream app link. It returns 403. Set `upstreamApps: true`, and
    the app opens.
 8. Open the in-flight list during a chat. The request shows
-   `auth_subject: ui-token-<n>`.
+   `auth_subject: ui-token-` and 16 hex characters.
 
 Then remove the hook. The UI shows the sign-in form. After a sign-in with an
 `operator`, `inference` and `model` key, steps 2 to 6 work as before.
