@@ -471,6 +471,33 @@ never reloads for a model route. It retries once and then runs the session
 check, as step 5 of "apiFetch" describes. A redirect from a model route
 does not start the check.
 
+A login proxy often puts its login page on another subdomain, such as
+`auth.example.com`. When the login ends, the proxy redirects each UI
+request there. `fetch` follows the redirect, the browser blocks the answer
+as a CORS error, and `fetch` throws. While the flag is set, a thrown
+request to a UI route also starts the session check. The caller still gets
+the original error. A thrown request to a model route does not start the
+check. A request that the caller stopped, with an `AbortError`, does not
+start it either. Two failures at the same time share one check.
+
+The live updates come from two event streams, `/api/events` and
+`/api/events/logs`. `connectServerEvents` in `ui/src/lib/serverEvents.ts`
+opens each one with `fetch` and reads the body. It does not use
+`EventSource`. When a stream fails, the code waits 1 to 5 seconds and
+connects again. A failed stream is a thrown `fetch`, an answer that is not
+a 2xx event stream, or a body that ends. While the flag is set, the stream
+starts one session check per failure burst, not one per retry. A burst
+starts at the first failure. The next open stream ends it. The
+stream calls `streamFetch`, so `apiFetch` does not also start a check for
+each retry. Without the flag, a stream failure starts no new check, and a
+401 still starts one, as it does today.
+
+Known limit: some login proxies send their login page as a 200 response,
+with no redirect. A UI route or the session check then looks like it
+worked, and the UI does not reload. The UI does not handle this case. The
+token route is different. Its answer must hold a token, so `mintUIToken`
+treats a 200 login page as a failed session, as the next paragraph says.
+
 `mintUIToken` treats a token response that holds no token as a failed
 session and takes the same reload path. This covers three cases. The first
 is a 2xx that is not JSON, such as a login page served as 200 HTML. The
@@ -511,6 +538,11 @@ No call site changes.
 7. While the flag from "Expired proxy login" is set, an opaque or
    redirected response from a UI route also runs `recheckSession`. A
    response from a model route does not.
+8. While the flag is set, a thrown request to a UI route also runs
+   `recheckSession`, and `apiFetch` then throws the original error. An
+   `AbortError` or a model route does not run it. `streamFetch` is
+   `apiFetch` for the event streams. While the flag is set, it runs no
+   session check, because the stream runs one per failure burst.
 
 The token logic sits in one exported function, `mintUIToken(method, path)`.
 `apiFetch` and the realtime page both call it. It returns the token. If the
@@ -645,6 +677,9 @@ The `mode` setting leaves room for other ways to know the user:
 | Mode header on every session response with the hook | If the check fails, the UI still needs the mode. Without it, the UI shows the key form. |
 | A 401 or 403 without the header reloads after this page saw `none` | The login proxy answers with its own 401 or 403, and that answer has no mode header. The flag stays in memory only. After a reload, a check without the header shows the key form, so a removed hook still leads to the key form. |
 | A redirect from a UI route starts a session check after `none` | A login proxy can redirect any request, not only the session check. The session check then decides. Model routes are left out, because a used or late token also gets a 401. |
+| A thrown UI request starts a session check after `none` | A login proxy on another subdomain makes a redirected request throw as a CORS error. A reload on a failed background request is the usual behavior of an app behind a login proxy. The caller still gets the error. An `AbortError` is the caller's own choice, so it starts no check. |
+| One session check per event stream failure burst | The stream connects again every 1 to 5 seconds. One check per burst finds an ended login without one request per retry. |
+| No reload for a login page sent as 200 | A 200 answer looks like success. The UI cannot tell it from a real answer without a check on every response. The token route is the exception, because its answer must hold a token. |
 | Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` goes with every request. |
 | Random token names | A counter shows how many tokens the server made. |
 | No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens exist to keep closed. |
@@ -825,6 +860,16 @@ UI:
   route also starts the check. Without `none` mode, a redirect does not.
 - A 401 from a model request with a token does not reload. A redirect from a
   model route does not start the check.
+- After `none` mode, a thrown request to a UI route starts one session
+  check and throws the original error. A failed check reloads the page. A
+  thrown model request, an `AbortError`, and a thrown request without
+  `none` mode start no check. Two thrown requests at the same time start
+  one check. The loop guard stops a second reload.
+- In `serverEvents.test.ts`, after `none` mode, a burst of stream failures
+  starts one session check. The test covers a thrown `fetch`, a 502, a 401
+  and a redirect, each over several retries. A stream that opens and drops
+  starts a new check. Without `none` mode, a thrown `fetch` or a 502 starts
+  no check, and a 401 shows the key form.
 - The loop guard stops a second reload within 30 seconds, also on a fresh
   page that sees `none` mode again.
 - A token response that is HTML, JSON without a token, or redirected takes
@@ -905,7 +950,13 @@ Run the same server behind a login proxy, with `mode: none`:
     `/api/` to a login page on the same origin. Open the Activity page.
     The page reloads once. Then it shows the message
     `Could not reach the UI after logging in.` with a Reload button.
-13. Serve the UI under a mount prefix, such as `/llama-swap/ui/`. Open the
+13. Put the proxy's login page on another subdomain, such as
+    `auth.example.com`, with llama-swap on `llama.example.com`. Open the
+    Models page. Log out on the login subdomain in another tab. Then open
+    the Activity page in the UI. The page reloads and the proxy shows its
+    login page. The browser console shows a CORS error. No key form
+    appears.
+14. Serve the UI under a mount prefix, such as `/llama-swap/ui/`. Open the
     realtime page. The token cookie path is `/llama-swap/v1/realtime`, and
     the socket opens.
 
