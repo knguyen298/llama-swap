@@ -106,17 +106,28 @@ function tokenBinding(path: string): string {
  * server also sets the token as a cookie for GET /v1/realtime, under the
  * mount prefix. Returns the token, or the token route's response when it
  * fails. When the login proxy answers in place of the token route, it
- * reloads the page for the proxy login and returns a 401 response.
+ * reloads the page for the proxy login and returns a 401 response. When
+ * the token request throws, it rethrows the error, after a session check
+ * if this page has seen none mode.
  */
 export async function mintUIToken(method: string, path: string, signal?: AbortSignal | null): Promise<string | Response> {
   if (get(proxyLoginState) !== "") return proxyLoginFailure();
-  const response = await fetchUI(tokenPath, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ method: method.toUpperCase(), path: tokenBinding(path), prefix: mountPrefix() }),
-    cache: "no-store",
-    signal,
-  });
+  let response: Response;
+  try {
+    response = await fetchUI(tokenPath, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: method.toUpperCase(), path: tokenBinding(path), prefix: mountPrefix() }),
+      cache: "no-store",
+      signal,
+    });
+  } catch (error) {
+    // The token route is a UI route, so a throw can be a login proxy's
+    // redirect to another origin. apiFetch leaves it out, because the
+    // request path is a model route.
+    if (!isAbort(error, signal)) await checkProxyLogin();
+    throw error;
+  }
   if (redirectedByProxy(response)) return proxyLoginFailure();
   if (response.status === 404) {
     // A config reload removed the uiAuth hook. The session check then
@@ -249,12 +260,32 @@ async function recheckSession(signal?: AbortSignal | null): Promise<void> {
   }
 }
 
+// Set while a listener waits for the browser to come back online.
+let onlineWait = false;
+
+function browserOffline(): boolean {
+  return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+// A reload while offline shows the browser's error page, so the check runs
+// again when the network returns.
+function checkWhenOnline(): void {
+  if (onlineWait) return;
+  onlineWait = true;
+  window.addEventListener("online", () => {
+    onlineWait = false;
+    void checkProxyLogin();
+  }, { once: true });
+}
+
 /**
  * Checks the session and reads the mode. After this page has seen none
  * mode, a check that fails with 401 or 403 reloads the page for the proxy
  * login and never asks for a key, with or without the mode header. In none
  * mode, or soon after such a reload, a check that the login proxy redirected
- * or that throws also reloads.
+ * or that throws also reloads. After this page has seen none mode, a check
+ * that throws while the browser is offline does not reload. It runs again
+ * when the browser comes back online.
  */
 export async function checkSession(): Promise<Response> {
   const revision = sessionRevision;
@@ -262,8 +293,12 @@ export async function checkSession(): Promise<Response> {
   try {
     response = await fetchUI(sessionPath, { cache: "no-store" });
   } catch (error) {
-    // A redirect to a login page on another origin fails as a CORS error.
-    if (proxyLoginExpected()) reloadForProxyLogin();
+    // A redirect to a login page on another origin fails as a CORS error,
+    // and the browser stays online.
+    if (proxyLoginExpected()) {
+      if (noneModeSeen && browserOffline()) checkWhenOnline();
+      else reloadForProxyLogin();
+    }
     throw error;
   }
   if (redirectedByProxy(response) && proxyLoginExpected()) {
