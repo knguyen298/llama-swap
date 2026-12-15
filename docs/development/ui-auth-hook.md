@@ -438,7 +438,8 @@ proxy's login again. In `none` mode, it reloads for a session check that:
 
 - gets a 401 or a 403,
 - fails as a network or CORS error, which is how a redirect to a login page
-  on another origin looks to `fetch`,
+  on another origin looks to `fetch`. The browser must be online for this
+  case. "Offline" below gives the exception.
 - or gets an opaque or redirected response.
 
 The login proxy can answer the session check with its own 401 or 403. That
@@ -480,6 +481,13 @@ the original error. A thrown request to a model route does not start the
 check. A request that the caller stopped, with an `AbortError`, does not
 start it either. Two failures at the same time share one check.
 
+The token route `POST /api/ui/token` is a UI route. The proxy redirects it
+too. So while the flag is set, a thrown token request in `mintUIToken`
+starts the session check, and `mintUIToken` then throws the original
+error. The Playground and the realtime page both get their tokens there.
+`apiFetch` itself starts no check for this throw, because the request it
+sends is for a model route. An `AbortError` starts no check.
+
 The live updates come from two event streams, `/api/events` and
 `/api/events/logs`. `connectServerEvents` in `ui/src/lib/serverEvents.ts`
 opens each one with `fetch` and reads the body. It does not use
@@ -491,6 +499,23 @@ starts at the first failure. The next open stream ends it. The
 stream calls `streamFetch`, so `apiFetch` does not also start a check for
 each retry. Without the flag, a stream failure starts no new check, and a
 401 still starts one, as it does today.
+
+Offline: a network drop or a laptop that wakes from sleep also makes
+requests throw. The session check then throws too, and a reload shows the
+browser's error page. So while the flag is set, a session check that throws
+while `navigator.onLine` is false does not reload. It also does not write
+the reload stamp. In place of the reload, the UI waits for the window
+`online` event once and then runs the session check again. If that check
+fails, the page reloads as usual. Only one `online` listener waits at a
+time. A 401, a 403 and a redirect still reload, online or not. A blocked
+cross-origin redirect throws while the browser is online, so that case
+still reloads. A fresh page without the flag shows the loop guard message
+as before.
+
+Known limit: the offline case needs the browser to report that it is
+offline. After a wake from sleep, `navigator.onLine` can be true before
+the network works. A check that throws then reloads onto the browser's
+error page.
 
 Known limit: some login proxies send their login page as a 200 response,
 with no redirect. A UI route or the session check then looks like it
@@ -540,13 +565,16 @@ No call site changes.
    response from a model route does not.
 8. While the flag is set, a thrown request to a UI route also runs
    `recheckSession`, and `apiFetch` then throws the original error. An
-   `AbortError` or a model route does not run it. `streamFetch` is
+   `AbortError` or a model route does not run it. For a model route, a
+   thrown token request runs the check in `mintUIToken`. `streamFetch` is
    `apiFetch` for the event streams. While the flag is set, it runs no
    session check, because the stream runs one per failure burst.
 
 The token logic sits in one exported function, `mintUIToken(method, path)`.
 `apiFetch` and the realtime page both call it. It returns the token. If the
-token route fails, it returns that route's response. It sends the mount prefix from
+token route fails, it returns that route's response. If the token request
+throws, it throws the error, after a session check while the flag is set.
+It sends the mount prefix from
 `mountPrefix()` in `ui/src/lib/apiPath.ts`, the value that `apiUrl` uses.
 
 The prefix list covers every model route that the UI calls: chat, messages,
@@ -678,6 +706,8 @@ The `mode` setting leaves room for other ways to know the user:
 | A 401 or 403 without the header reloads after this page saw `none` | The login proxy answers with its own 401 or 403, and that answer has no mode header. The flag stays in memory only. After a reload, a check without the header shows the key form, so a removed hook still leads to the key form. |
 | A redirect from a UI route starts a session check after `none` | A login proxy can redirect any request, not only the session check. The session check then decides. Model routes are left out, because a used or late token also gets a 401. |
 | A thrown UI request starts a session check after `none` | A login proxy on another subdomain makes a redirected request throw as a CORS error. A reload on a failed background request is the usual behavior of an app behind a login proxy. The caller still gets the error. An `AbortError` is the caller's own choice, so it starts no check. |
+| A thrown token request starts a session check after `none` | The token route is a UI route, so a login proxy redirects it as it redirects other UI routes. The Playground and the realtime page reach the proxy first through this route. |
+| No reload for a thrown session check while the browser is offline | A reload while offline shows the browser's error page, and the UI is lost. The check runs again on the `online` event. The browser stays online for a blocked cross-origin redirect, so that case still reloads. |
 | One session check per event stream failure burst | The stream connects again every 1 to 5 seconds. One check per burst finds an ended login without one request per retry. |
 | No reload for a login page sent as 200 | A 200 answer looks like success. The UI cannot tell it from a real answer without a check on every response. The token route is the exception, because its answer must hold a token. |
 | Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` goes with every request. |
@@ -865,6 +895,19 @@ UI:
   thrown model request, an `AbortError`, and a thrown request without
   `none` mode start no check. Two thrown requests at the same time start
   one check. The loop guard stops a second reload.
+- After `none` mode, a thrown token request starts one session check, and a
+  failed check reloads the page. This works through `apiFetch` and through
+  `mintUIToken` for the realtime token. A thrown token request without
+  `none` mode and an `AbortError` start no check.
+- After `none` mode, a session check that throws while `navigator.onLine`
+  is false does not reload and writes no reload stamp. It adds one `online`
+  listener. When `online` fires, the check runs again. If that check fails,
+  the page reloads. Two offline failures add one listener. After the
+  listener runs, a new offline failure adds a new one. A 401, a 403 or a
+  redirect still reloads while offline. A fresh page with a recent stamp
+  still shows the loop guard message. In `serverEvents.test.ts`, an
+  offline stream failure does not reload, and the `online` event runs the
+  check again.
 - In `serverEvents.test.ts`, after `none` mode, a burst of stream failures
   starts one session check. The test covers a thrown `fetch`, a 502, a 401
   and a redirect, each over several retries. A stream that opens and drops
@@ -959,6 +1002,13 @@ Run the same server behind a login proxy, with `mode: none`:
 14. Serve the UI under a mount prefix, such as `/llama-swap/ui/`. Open the
     realtime page. The token cookie path is `/llama-swap/v1/realtime`, and
     the socket opens.
+15. Open the Activity page. Turn off the network, for example with the
+    browser's offline mode in its developer tools. Open the Models page and
+    wait 10 seconds. The page does not reload, and no browser error page
+    appears. Turn the network on. The page stays, and the live updates
+    start again. Then turn off the network again, open the Activity page,
+    and delete the proxy's login cookie in the developer tools. Turn the
+    network on. The page reloads and the proxy shows its login page.
 
 Then remove the hook while the UI is open, and send a chat. The page
 reloads once and then shows the sign-in form. After a sign-in with an
