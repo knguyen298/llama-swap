@@ -219,3 +219,27 @@ func TestServer_UITokenRealtimeWebSocket(t *testing.T) {
 	assert.Error(t, err)
 	assert.Equal(t, http.StatusForbidden, status, "the refused cookie is spent")
 }
+
+// loadModel keeps "/" in a model ID as a path separator, so a Load token for
+// such a model must open /upstream/<part>/<part>/.
+func TestServer_UITokenLoadModelWithSlash(t *testing.T) {
+	yaml := strings.Replace(uiAuthTestConfig, "  m1:\n", "  org/m2:\n    proxy: http://localhost:3\n  m1:\n", 1)
+	cfg, err := config.LoadConfigFromReader(strings.NewReader(yaml))
+	require.NoError(t, err)
+	local := newStubRouter([]string{"m1", "my model", "org/m2"}, "local")
+	var gotPath string
+	local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}
+	s := newTestServerWithConfig(cfg, local, newStubRouter(nil, ""))
+	t.Cleanup(func() { s.store.Close() })
+
+	token := mintToken(t, s, http.MethodGet, "/upstream/org/m2/")
+	w := uiReq{method: http.MethodGet, path: "/upstream/org/m2/?_=1", headers: bearer(token)}.serve(s)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "/", gotPath)
+
+	w = requestToken(s, http.MethodGet, "/upstream/org/m2/v1/")
+	assert.Equal(t, http.StatusForbidden, w.Code, "a deeper path of a model with a slash")
+}

@@ -475,7 +475,9 @@ No call site changes.
    `/upstream/`, it gets a token first. It uses `init.method`, or `GET`.
 3. It then adds `Authorization: Bearer <token>` and sends the request.
 4. If the token route fails, `apiFetch` returns that response to the
-   caller, which shows it as any failed request.
+   caller, which shows it as any failed request. Two failures do more
+   first, as "Expired proxy login" describes: a 404 runs the session
+   check, and an answer without a token reloads the page and returns a 401.
 5. If the server answers 401, it gets a new token and sends the request once
    more. This retry runs before the existing `recheckSession` call on 401
    and 403. If the retry also fails, `recheckSession` runs. A browser can hold a request in its queue. For example, the request
@@ -763,7 +765,8 @@ auth:
   key request has none.
 - `TestServer_RouteAccess` runs without the hook, where
   `POST /api/ui/token` is absent, and with the hook, where it lists it.
-- A Load token for a model ID with a space opens `/upstream/<model>/`.
+- A Load token for a model ID with a space opens `/upstream/<model>/`, and
+  so does one for a model ID with `/`, such as `/upstream/org/m2/`.
 - The token route logs each new token with its name and client address.
 - Without the hook, every existing auth test passes with no change.
 
@@ -789,8 +792,8 @@ UI:
   also for the realtime token. A 404 from a model route does not.
 - `loadModel` keeps `/` in a model ID and encodes a space as `%20`.
 
-The UI has no component test setup, so the tests check the stores in
-`uiAuth.ts`, not `SessionGate.svelte`.
+No test renders `SessionGate.svelte`. The one Playwright spec covers the
+chat message only, so these tests check the stores in `uiAuth.ts`.
 
 `make test-dev` must pass.
 

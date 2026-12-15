@@ -206,7 +206,9 @@ code.
   - The token route accepts only `CredentialUI`. It looks up the route with
     `mux.Handler` and its grant in the route table. It accepts `inference`
     routes and `GET /upstream/<model>/`, and refuses a path that is not
-    clean. It sets the cookie only for `GET /v1/realtime`.
+    clean. It refuses a `prefix` that is not empty or a clean rooted path
+    with a 400. It sets the cookie only for `GET /v1/realtime`, with the
+    path `prefix` plus `/v1/realtime`.
   - `inflightTracker.Add` copies the subject into `Metadata` as
     `auth_subject`, only for `CredentialUIToken`.
   - `validateAuthHooks` allows at most one `uiAuth`, and refuses it with
