@@ -497,7 +497,9 @@ export async function cancelInflightRequest(id: string): Promise<void> {
 
 export async function loadModel(model: string, signal?: AbortSignal): Promise<void> {
   try {
-    const response = await apiFetch(`/upstream/${encodeURIComponent(model)}/?_=${Date.now()}`, {
+    // Each part on its own, so "/" in a model ID stays a path separator.
+    const modelPath = model.split("/").map(encodeURIComponent).join("/");
+    const response = await apiFetch(`/upstream/${modelPath}/?_=${Date.now()}`, {
       method: "GET",
       signal,
     });
