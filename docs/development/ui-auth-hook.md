@@ -269,8 +269,10 @@ A token lets one Playground or Help request pass the inference check.
 ### Making a token
 
 1. The UI sends `POST /api/ui/token` with the method and path of the request
-   that it will send next. Example body:
-   `{"method": "POST", "path": "/v1/chat/completions"}`.
+   that it will send next, and its mount prefix. The prefix is the value
+   that `apiUrl` puts in front of each request, and it is empty without a
+   prefix. Example body:
+   `{"method": "POST", "path": "/v1/chat/completions", "prefix": "/llama-swap"}`.
 2. The route needs `operator`. It also refuses any request whose credential
    is not `CredentialUI`. An API key with only `operator` therefore cannot
    make tokens to get inference.
@@ -282,6 +284,11 @@ A token lets one Playground or Help request pass the inference check.
    rest of the path must be `/`.
    - A malformed body gets a 400. So does a path that is not a rooted path,
      or that has a query string, a scheme or a host.
+   - A prefix that is not empty must be a clean rooted path: it starts with
+     `/`, does not end with `/`, `path.Clean` leaves it unchanged, and it
+     holds no `..`. It cannot hold a query, a fragment, a scheme or a host,
+     a space, a control character, a non-ASCII byte, `;` or `\`. Any other
+     prefix gets a 400. A missing prefix is empty.
    - A path that the route does not accept gets a 403. This includes a path
      that is not clean, such as `/v1/../v1/models`: for it, `mux.Handler`
      returns the pattern of the path that it redirects to.
@@ -289,9 +296,13 @@ A token lets one Playground or Help request pass the inference check.
    `{"token": "...", "expiresIn": 120}`.
 5. For `GET /v1/realtime`, the route also sets the token as the cookie
    `llama-swap-ui-token`. The cookie is `HttpOnly` and `SameSite=Strict`, and
-   has `Max-Age=120`. Its path is the mount prefix plus `/v1/realtime`, and
-   it is `Secure` over HTTPS. The route uses the same code as
-   `issueUISession` for the path and `Secure`.
+   has `Max-Age=120`. Its path is the prefix from the request plus
+   `/v1/realtime`, so it is `/v1/realtime` with no prefix and never `/`. It
+   is `Secure` over HTTPS. `Secure` comes from `uiCookieScope`, the same
+   code that `issueUISession` uses.
+   - The session cookie still takes its prefix from the `Referer`. The
+     server issues it only without the hook, so changing it would change
+     the no-hook path.
 6. The server adds the route only for a configuration with a `uiAuth` hook.
    Upstream adds `/api/mcp` only for a configuration with the help agent on.
    This route follows the same practice. `TestServer_RouteAccess` lists it.
@@ -398,9 +409,11 @@ token route. All listeners keep one hook chain.
 
 ### Mode detection
 
-The UI calls `GET /api/ui/session` at startup. If the hook allowed that call
-with `CredentialUI`, the response adds `X-Llama-Swap-UI-Auth: none`. The UI
-stores the mode. Without the header, the UI works as it does now.
+The UI calls `GET /api/ui/session` at startup. With a `uiAuth` hook in the
+configuration, every response to that call adds
+`X-Llama-Swap-UI-Auth: none`, also a 401 or a 403. The UI therefore knows the
+mode when the check fails. The UI stores the mode of each response. Without
+the header, the UI works as it does now.
 
 ### apiFetch
 

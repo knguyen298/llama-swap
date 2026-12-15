@@ -291,9 +291,10 @@ func uiSessionStreamContext(r *http.Request) (context.Context, context.CancelFun
 //   - DELETE signs out, and needs no session, so an expired one can too.
 //
 // With a uiAuth hook (tokens not nil), the sign-in is off and the session
-// cookie is never read, so the probe neither marks nor renews a session. A
-// probe that the hook allowed as a UI request reports the hook's mode in
-// uiAuthModeHeader.
+// cookie is never read, so the probe neither marks nor renews a session.
+// Every probe reports the hook's mode in uiAuthModeHeader. A failed probe
+// reports it too, so the UI sends the browser back through the login proxy
+// and never shows the key form.
 func (s *uiSessions) handler(authMW chain.Middleware, tokens *auth.UITokenTable) http.Handler {
 	var signIn http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		swaputil.SendResponse(w, r, http.StatusNotFound, "not found: the key sign-in is off while the uiAuth hook is set")
@@ -312,11 +313,12 @@ func (s *uiSessions) handler(authMW chain.Middleware, tokens *auth.UITokenTable)
 			probe := r.Clone(r.Context())
 			probe.Header.Del("Authorization")
 			probe.Header.Del("X-API-Key")
-			authMW(http.HandlerFunc(func(w http.ResponseWriter, checked *http.Request) {
+			if tokens != nil {
+				w.Header().Set(uiAuthModeHeader, tokens.Mode())
+			}
+			authMW(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				if tokens == nil {
 					s.probe(w, r, r.Header.Get(uiSessionRenewHeader) == "1")
-				} else if id := auth.FromRequest(checked); id != nil && id.Credential() == auth.CredentialUI {
-					w.Header().Set(uiAuthModeHeader, tokens.Mode())
 				}
 				w.WriteHeader(http.StatusNoContent)
 			})).ServeHTTP(w, probe)

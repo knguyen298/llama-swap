@@ -296,8 +296,8 @@ code.
     The hooks' copy keeps the other cookies.
   - `runAuthChain` removes `Authorization` from the handler's copy of a
     `CredentialUIToken` request.
-  - `GET /api/ui/session` adds `X-Llama-Swap-UI-Auth: <mode>` for a
-    `CredentialUI` request, and the UI turns on its token logic.
+  - `GET /api/ui/session` adds `X-Llama-Swap-UI-Auth: <mode>` to every
+    response, failed ones too, and the UI turns on its token logic.
   - The token route accepts only `CredentialUI`. It looks up the route with
     `mux.Handler` and its grant in the route table. It accepts `inference`
     routes and `GET /upstream/<model>/`, and refuses a path that is not
