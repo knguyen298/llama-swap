@@ -4,7 +4,7 @@ summary: Require API keys with apiKeys or an auth hook chain, limit keys with au
 category: guides
 tags: [security, api-keys, auth, authfile, grants, roles, secrets, env, rate-limit, users, permissions, access-control, hash, sha256, uiauth, web-ui, reverse-proxy, authelia, traefik, login]
 config_keys: [apiKeys, auth, macros, peers.*.apiKey, models.*.env]
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # API keys and keeping secrets out of your config
@@ -252,12 +252,18 @@ What changes with the hook:
 - API keys work as before. A wrong key still gets a `401`.
 - The key sign-in is off: `POST /api/ui/session` answers `404`, and an old
   session cookie is ignored.
-- No cookie reaches a model server, a peer or an upstream app.
+- No cookie reaches a model server, a peer or an upstream app. Only
+  `Cookie` and the token's `Authorization` are removed. Identity headers
+  that the proxy adds, such as `Remote-User`, `Cf-Access-Jwt-Assertion` or
+  `X-Forwarded-Access-Token`, still reach local model servers, as they do
+  without the hook. Remove them in the proxy if a model server should not
+  see them.
 - `upstreamApps: true` opens `/upstream/<model>/`, `/comfyui/` and
   `/audiocpp/` to the web UI. These pages then get model access without a
   token. Upstream apps that need their own cookies do not work.
 
-The list can hold one `uiAuth` hook, anywhere before `allow`.
+The list can hold one `uiAuth` hook, in any position. It cannot hold
+`allow` as well, because `allow` lets every request in without a key.
 
 ### Proxy setup
 
@@ -297,7 +303,10 @@ http:
 ### What goes wrong
 
 - **llama-swap is reachable without the proxy.** Anyone who can reach it
-  can fake the browser headers and get `operator`, then make tokens.
+  can fake the browser headers and get `operator`, then make tokens. This
+  includes a web page in a browser that can reach llama-swap directly, for
+  example on the same network: the hook does not check `Host`, so DNS
+  rebinding makes the page's requests same-origin.
 - **A proxy that logs users in with HTTP Basic, or adds a Bearer header.**
   The web UI's requests then carry a key, and the hook leaves them to the
   key hooks, which refuse them. Use a cookie-based login.
@@ -305,14 +314,23 @@ http:
   the same-origin test, and the web UI gets `401`.
 - **`uiAuth` with `tailcat.admin: true`** fails to load. Tailcat clients do
   not pass through the login proxy.
-- **The old top-level `uiAuth:` key** fails to load. Move it into `auth` as
-  a hook, as above.
 - **An upstream app link returns `403`.** Set `upstreamApps: true`.
+- **The proxy login ends while the UI is open.** The UI reloads the page,
+  so the proxy asks for a login again. It never shows the key form.
+- **The UI does not reload after the login ends.** The proxy sends its
+  login page as a `200` answer, with no redirect and no `401`. The UI
+  cannot tell that answer from a real one. Set the proxy to redirect or to
+  answer `401`.
+- **"Could not reach the UI after logging in. Your proxy may be
+  misconfigured."** The UI reloaded less than 30 seconds ago and still gets
+  a login page or a `401` from `/api/ui/session`. Check that the proxy sends
+  `/api/` to llama-swap after the login and keeps `Host`.
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
-  `only one uiAuth hook is allowed`.
+  `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
+  `allow` fail with `cannot be used with allow`.
 
-Each new token is logged at info level with its name, such as
-`ui-token-41`. The in-flight list shows the same name as `auth_subject` on
+Each new token is logged at info level with a random name, such as
+`ui-token-3f9a1c2e7b04d851`. The in-flight list shows the same name as `auth_subject` on
 the request that the token opened.
 
 ## Keep the keys out of the file

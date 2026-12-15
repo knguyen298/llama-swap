@@ -16,9 +16,31 @@ import (
 const uiTokenPath = "/api/ui/token"
 
 // uiTokenRequest names the request that the UI sends next with the token.
+// Prefix is the mount prefix that the UI puts in front of its requests, or
+// empty. Only the realtime cookie uses it, as the start of its path.
 type uiTokenRequest struct {
 	Method string `json:"method"`
 	Path   string `json:"path"`
+	Prefix string `json:"prefix"`
+}
+
+// validUIPrefix accepts an empty prefix or a clean rooted path without a
+// trailing slash. It refuses bytes that a cookie path cannot hold, so that
+// the cookie path is exactly the prefix and /v1/realtime.
+func validUIPrefix(p string) bool {
+	if p == "" {
+		return true
+	}
+	if !strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || path.Clean(p) != p || strings.Contains(p, "..") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		switch b := p[i]; {
+		case b <= ' ' || b >= 0x7f, b == ';', b == '?', b == '#', b == '\\':
+			return false
+		}
+	}
+	return true
 }
 
 // newUITokenHandler serves POST /api/ui/token for a chain with a uiAuth
@@ -45,6 +67,10 @@ func (s *Server) newUITokenHandler(tokens *auth.UITokenTable, mux *http.ServeMux
 			swaputil.SendResponse(w, r, http.StatusBadRequest, "bad request: path must be a path without a query")
 			return
 		}
+		if !validUIPrefix(body.Prefix) {
+			swaputil.SendResponse(w, r, http.StatusBadRequest, "bad request: prefix must be empty or a clean path such as /llama-swap")
+			return
+		}
 
 		need, ok := s.uiTokenGrant(mux, access, body.Method, u)
 		if !ok {
@@ -66,11 +92,11 @@ func (s *Server) newUITokenHandler(tokens *auth.UITokenTable, mux *http.ServeMux
 
 		ttl := int(auth.UITokenTTL.Seconds())
 		if body.Method == http.MethodGet && escaped == "/v1/realtime" {
-			prefix, secure := uiCookieScope(r)
+			_, secure := uiCookieScope(r)
 			http.SetCookie(w, &http.Cookie{
 				Name:     auth.UITokenCookie,
 				Value:    tok.Value,
-				Path:     prefix + "/v1/realtime",
+				Path:     body.Prefix + "/v1/realtime",
 				MaxAge:   ttl,
 				HttpOnly: true,
 				Secure:   secure,

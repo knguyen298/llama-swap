@@ -26,9 +26,14 @@ export function uiPrefix(pathname: string): string {
   return "";
 }
 
+/** The current mount prefix, or "" without one or without a browser. */
+export function mountPrefix(): string {
+  if (typeof window === "undefined") return "";
+  return uiPrefix(window.location.pathname);
+}
+
 /** Prefix a rooted server path with the current mount prefix. */
 export function apiUrl(path: string): string {
-  if (typeof window === "undefined") return path;
-  const prefix = uiPrefix(window.location.pathname);
+  const prefix = mountPrefix();
   return prefix ? prefix + path : path;
 }

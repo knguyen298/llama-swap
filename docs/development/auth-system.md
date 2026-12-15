@@ -79,7 +79,7 @@ auth:
 - `validateAuth` (called from `LoadConfigFromReader`) checks: not both
   `apiKeys` and `auth`; `auth: []` is an error; settings present exactly when
   the hook has a settings type; each `Settings.Validate()`; `allow` is last;
-  at most one `uiAuth`, and not with `tailcat.admin: true`.
+  at most one `uiAuth`, and not with `allow` or `tailcat.admin: true`.
   Errors look like `auth[1] (apiKeys): settings.keys[0]: ...`.
 - Macros and `${env.*}` are expanded before decoding, so settings values can
   use them with no extra code.
@@ -189,7 +189,8 @@ code.
   Expired tokens are removed on each mint and lookup. A reload builds a new
   hook, so open tokens stop working.
 - A token carries `inference` or `upstream`, the hook's `models` patterns,
-  `CredentialUIToken`, and a counter name (`ui-token-<n>`) as the subject.
+  `CredentialUIToken`, and a random name (`ui-token-` and 16 hex
+  characters from 8 bytes of `crypto/rand`) as the subject.
 - Outside the hook, because a hook only returns a decision:
   - `routes()` calls `auth.UITokens(s.authHooks)`. When it is not nil, it
     runs the chain with `acceptSession` false, registers
@@ -200,17 +201,18 @@ code.
     The hooks' copy keeps the other cookies.
   - `runAuthChain` removes `Authorization` from the handler's copy of a
     `CredentialUIToken` request.
-  - `GET /api/ui/session` adds `X-Llama-Swap-UI-Auth: <mode>` for a
-    `CredentialUI` request, and the UI turns on its token logic.
+  - `GET /api/ui/session` adds `X-Llama-Swap-UI-Auth: <mode>` to every
+    response, failed ones too, and the UI turns on its token logic.
   - The token route accepts only `CredentialUI`. It looks up the route with
     `mux.Handler` and its grant in the route table. It accepts `inference`
     routes and `GET /upstream/<model>/`, and refuses a path that is not
-    clean. It sets the cookie only for `GET /v1/realtime`.
+    clean. It refuses a `prefix` that is not empty or a clean rooted path
+    with a 400. It sets the cookie only for `GET /v1/realtime`, with the
+    path `prefix` plus `/v1/realtime`.
   - `inflightTracker.Add` copies the subject into `Metadata` as
     `auth_subject`, only for `CredentialUIToken`.
   - `validateAuthHooks` allows at most one `uiAuth`, and refuses it with
-    `tailcat.admin: true`. `LoadConfigFromReader` refuses the old top-level
-    `uiAuth` key.
+    `allow` or `tailcat.admin: true`.
 
 ## Grants
 
@@ -365,7 +367,8 @@ Example: a hook named `myHook` with a `path` setting.
   `s.routes()` must also set `s.authHooks = mustAuthHooks(s.cfg)`
   (`internal/server/server_test.go`). Otherwise the old chain keeps running.
 - `POST /api/ui/token` exists only with a `uiAuth` hook, so
-  `TestServer_RouteAccess` builds its server with one. `uiAuthServer` in
+  `TestServer_RouteAccess` runs once without hooks and once with one.
+  `uiAuthServer` in
   `internal/server/ui_token_test.go` builds a server with `uiAuth` and
   `apiKeys`.
 - `stubHook` in `internal/server/auth_test.go` returns a fixed decision or

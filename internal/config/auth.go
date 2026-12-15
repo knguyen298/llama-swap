@@ -257,6 +257,11 @@ func validateAuthHooks(hooks []AuthHook, tailcat *TailcatConfig) error {
 			uiAuth = i
 		}
 	}
+	// allow would let keyless model requests in, which the uiAuth tokens
+	// exist to keep out.
+	if uiAuth >= 0 && hooks[len(hooks)-1].Use == AuthHookAllow {
+		return fmt.Errorf("auth[%d] (uiAuth): cannot be used with allow; allow lets every request in without a key", uiAuth)
+	}
 	// Tailcat clients do not pass through the login proxy, so they must not
 	// get operator from browser headers they can fake.
 	if uiAuth >= 0 && tailcat != nil && tailcat.Admin {

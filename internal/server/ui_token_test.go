@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -75,7 +76,11 @@ func (q uiReq) serve(s *Server) *httptest.ResponseRecorder {
 var uiPage = map[string]string{"Sec-Fetch-Site": "same-origin", "Referer": "http://swap.test/prefix/ui/"}
 
 func requestToken(s *Server, method, path string) *httptest.ResponseRecorder {
-	body, _ := json.Marshal(uiTokenRequest{Method: method, Path: path})
+	return requestTokenWithPrefix(s, method, path, "")
+}
+
+func requestTokenWithPrefix(s *Server, method, path, prefix string) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(uiTokenRequest{Method: method, Path: path, Prefix: prefix})
 	return uiReq{method: http.MethodPost, path: uiTokenPath, body: string(body), headers: uiPage}.serve(s)
 }
 
@@ -135,17 +140,52 @@ func TestServer_UIAuthSessionRoute(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, w.Code)
 	assert.Equal(t, "none", w.Header().Get(uiAuthModeHeader))
 
+	// A failed check still names the mode, so the UI goes back through the
+	// login proxy and does not show the key form.
+	for name, headers := range map[string]map[string]string{
+		"no browser headers": nil,
+		"cross-site":         {"Sec-Fetch-Site": "cross-site"},
+		"key only":           bearer("sk-good"),
+	} {
+		w = uiReq{method: http.MethodGet, path: uiSessionPath, headers: headers}.serve(s)
+		assert.Equal(t, http.StatusUnauthorized, w.Code, name)
+		assert.Equal(t, "none", w.Header().Get(uiAuthModeHeader), name)
+	}
+
 	w = uiReq{method: http.MethodPost, path: uiSessionPath, headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Authorization": "Bearer sk-good"}}.serve(s)
 	assert.Equal(t, http.StatusNotFound, w.Code)
 	assert.Empty(t, w.Result().Cookies())
 
 	w = uiReq{method: http.MethodPost, path: uiSessionPath, headers: uiPage}.serve(s)
 	assert.Equal(t, http.StatusNotFound, w.Code)
+}
+
+func TestServer_UIAuthSessionRouteWithoutTheHook(t *testing.T) {
+	for name, cfg := range map[string]config.Config{
+		"apiKeys":   {RequiredAPIKeys: []string{"sk-good"}},
+		"no auth":   {},
+		"allow":     {Auth: []config.AuthHook{{Use: config.AuthHookAllow}}},
+		"auth list": {Auth: []config.AuthHook{{Use: config.AuthHookAPIKeys, Settings: &config.AuthAPIKeysSettings{Keys: []string{"sk-good"}}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plain := newTestServerWithConfig(cfg, newStubRouter(nil, ""), newStubRouter(nil, ""))
+			t.Cleanup(func() { plain.store.Close() })
+			w := uiReq{method: http.MethodGet, path: uiSessionPath, headers: uiPage}.serve(plain)
+			assert.Empty(t, w.Header().Values(uiAuthModeHeader), "status %d", w.Code)
+		})
+	}
 
 	plain := newTestServerWithConfig(config.Config{RequiredAPIKeys: []string{"sk-good"}}, newStubRouter(nil, ""), newStubRouter(nil, ""))
 	t.Cleanup(func() { plain.store.Close() })
-	w = uiReq{method: http.MethodGet, path: uiSessionPath, headers: bearer("sk-good")}.serve(plain)
-	assert.Empty(t, w.Header().Get(uiAuthModeHeader), "no mode header without the hook")
+	w := uiReq{method: http.MethodGet, path: uiSessionPath, headers: uiPage}.serve(plain)
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Empty(t, w.Header().Values(uiAuthModeHeader))
+
+	w = uiReq{method: http.MethodPost, path: uiSessionPath, headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Authorization": "Bearer sk-good"}}.serve(plain)
+	require.Equal(t, http.StatusNoContent, w.Code)
+	w = uiReq{method: http.MethodGet, path: uiSessionPath, headers: uiPage, cookies: w.Result().Cookies()}.serve(plain)
+	require.Equal(t, http.StatusNoContent, w.Code, "signed in with the session cookie")
+	assert.Empty(t, w.Header().Values(uiAuthModeHeader))
 }
 
 func TestServer_UIAuthStaleSessionCookie(t *testing.T) {
@@ -211,6 +251,9 @@ func TestServer_UITokenRoute(t *testing.T) {
 		{"unknown route", http.MethodGet, "/nothing", http.StatusForbidden},
 		{"wrong method for the route", http.MethodGet, "/v1/chat/completions", http.StatusForbidden},
 		{"deeper upstream path", http.MethodGet, "/upstream/m1/v1/chat/completions", http.StatusForbidden},
+		{"deeper upstream path with a slash", http.MethodGet, "/upstream/m1/v1/", http.StatusForbidden},
+		{"deeper upstream path of a model with a space", http.MethodGet, "/upstream/my%20model/v1/models/", http.StatusForbidden},
+		{"deep upstream path with a slash", http.MethodGet, "/upstream/m1/a/b/", http.StatusForbidden},
 		{"upstream without the slash", http.MethodGet, "/upstream/m1", http.StatusForbidden},
 		{"upstream POST", http.MethodPost, "/upstream/m1/", http.StatusForbidden},
 		{"unknown upstream model", http.MethodGet, "/upstream/nope/", http.StatusForbidden},
@@ -261,7 +304,7 @@ func TestServer_UITokenLogged(t *testing.T) {
 	s, _, _ := uiAuthServer(t, uiAuthTestConfig)
 	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
 	logs := string(s.logs.ProxyLogs.GetHistory())
-	assert.Contains(t, logs, "ui token ui-token-1 made for POST /v1/chat/completions from 192.0.2.1")
+	assert.Regexp(t, `ui token ui-token-[0-9a-f]{16} made for POST /v1/chat/completions from 192\.0\.2\.1`, logs)
 	assert.NotContains(t, logs, token)
 }
 
@@ -279,12 +322,18 @@ func TestServer_UITokenRequest(t *testing.T) {
 		t.Run(model, func(t *testing.T) {
 			got = nil
 			token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
-			req := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"` + model + `"}`, headers: bearer(token), cookies: []*http.Cookie{proxyCookie}}
+			headers := bearer(token)
+			headers["Remote-User"] = "alice"
+			headers["Cf-Access-Jwt-Assertion"] = "jwt"
+			req := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"` + model + `"}`, headers: headers, cookies: []*http.Cookie{proxyCookie}}
 			w := req.serve(s)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			require.NotNil(t, got)
 			assert.Empty(t, got.Values("Authorization"))
 			assert.Empty(t, got.Values("Cookie"))
+			// As in upstream, identity headers from the login proxy pass.
+			assert.Equal(t, "alice", got.Get("Remote-User"))
+			assert.Equal(t, "jwt", got.Get("Cf-Access-Jwt-Assertion"))
 
 			w = req.serve(s)
 			assert.Equal(t, http.StatusUnauthorized, w.Code, "second use")
@@ -320,7 +369,7 @@ func TestServer_UITokenRealtimeCookie(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}
 
-	w := requestToken(s, http.MethodGet, "/v1/realtime")
+	w := requestTokenWithPrefix(s, http.MethodGet, "/v1/realtime", "/prefix")
 	require.Equal(t, http.StatusOK, w.Code)
 	cookies := w.Result().Cookies()
 	require.Len(t, cookies, 1)
@@ -345,15 +394,43 @@ func TestServer_UITokenRealtimeCookie(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, socket("http://evil.test", c).Code, "cross-origin socket")
 	assert.Equal(t, http.StatusForbidden, socket("http://swap.test", c).Code, "the refused token is gone")
 
-	secure := uiReq{method: http.MethodPost, path: uiTokenPath, body: `{"method":"GET","path":"/v1/realtime"}`, headers: map[string]string{
-		"Sec-Fetch-Site": "same-origin", "Referer": "https://swap.test/ui/",
+	secure := uiReq{method: http.MethodPost, path: uiTokenPath, body: `{"method":"GET","path":"/v1/realtime","prefix":"/a/b"}`, headers: map[string]string{
+		"Sec-Fetch-Site": "same-origin", "Referer": "https://swap.test/a/b/ui/",
 	}}.serve(s)
 	require.Equal(t, http.StatusOK, secure.Code)
 	assert.True(t, secure.Result().Cookies()[0].Secure)
-	assert.Equal(t, "/v1/realtime", secure.Result().Cookies()[0].Path)
+	assert.Equal(t, "/a/b/v1/realtime", secure.Result().Cookies()[0].Path)
 
 	w = requestToken(s, http.MethodPost, "/v1/chat/completions")
 	assert.Empty(t, w.Result().Cookies(), "only the realtime token is a cookie")
+}
+
+// The cookie path comes from the prefix in the token request, not from the
+// Referer, and an empty prefix gives /v1/realtime, never /.
+func TestServer_UITokenRealtimeCookiePrefix(t *testing.T) {
+	s, _, _ := uiAuthServer(t, uiAuthTestConfig)
+	cookiePath := func(prefix string) string {
+		w := requestTokenWithPrefix(s, http.MethodGet, "/v1/realtime", prefix)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Len(t, w.Result().Cookies(), 1)
+		return w.Result().Cookies()[0].Path
+	}
+	assert.Equal(t, "/v1/realtime", cookiePath(""), "the Referer has /prefix, the body has none")
+	assert.Equal(t, "/prefix/v1/realtime", cookiePath("/prefix"))
+	assert.Equal(t, "/a/llama-swap/v1/realtime", cookiePath("/a/llama-swap"))
+	assert.Equal(t, "/my%20swap/v1/realtime", cookiePath("/my%20swap"))
+
+	for _, prefix := range []string{
+		"/", "prefix", "/prefix/", "//prefix", "/a//b", "/a/./b", "/a/../b", "/a..b",
+		"/a?b", "/a#b", "/a;b", "/a b", "/a\tb", "/a\x00b", "/a\x7fb", "/\u00e4",
+		"http://evil.test/x", "//evil.test/x", "/a\\b",
+	} {
+		w := requestTokenWithPrefix(s, http.MethodGet, "/v1/realtime", prefix)
+		assert.Equal(t, http.StatusBadRequest, w.Code, "prefix %q", prefix)
+		assert.Empty(t, w.Result().Cookies(), "prefix %q", prefix)
+	}
+	w := requestTokenWithPrefix(s, http.MethodPost, "/v1/chat/completions", "/a/../b")
+	assert.Equal(t, http.StatusBadRequest, w.Code, "every token request checks the prefix")
 }
 
 func TestServer_UITokenInflightSubject(t *testing.T) {
@@ -367,9 +444,11 @@ func TestServer_UITokenInflightSubject(t *testing.T) {
 	}
 
 	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
+	name := regexp.MustCompile(`ui token (ui-token-[0-9a-f]{16}) made`).FindStringSubmatch(string(s.logs.ProxyLogs.GetHistory()))
+	require.Len(t, name, 2)
 	w := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer(token)}.serve(s)
 	require.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "ui-token-1", metadata["auth_subject"])
+	assert.Equal(t, name[1], metadata["auth_subject"], "the in-flight entry shows the logged name")
 
 	w = uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer("sk-good")}.serve(s)
 	require.Equal(t, http.StatusOK, w.Code)
