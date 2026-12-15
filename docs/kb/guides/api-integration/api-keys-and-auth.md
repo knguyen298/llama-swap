@@ -305,8 +305,6 @@ http:
   the same-origin test, and the web UI gets `401`.
 - **`uiAuth` with `tailcat.admin: true`** fails to load. Tailcat clients do
   not pass through the login proxy.
-- **The old top-level `uiAuth:` key** fails to load. Move it into `auth` as
-  a hook, as above.
 - **An upstream app link returns `403`.** Set `upstreamApps: true`.
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
   `only one uiAuth hook is allowed`.

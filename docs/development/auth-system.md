@@ -209,8 +209,7 @@ code.
   - `inflightTracker.Add` copies the subject into `Metadata` as
     `auth_subject`, only for `CredentialUIToken`.
   - `validateAuthHooks` allows at most one `uiAuth`, and refuses it with
-    `tailcat.admin: true`. `LoadConfigFromReader` refuses the old top-level
-    `uiAuth` key.
+    `tailcat.admin: true`.
 
 ## Grants
 
