@@ -1,4 +1,4 @@
-import { apiFetch, loginRequired } from "./uiAuth";
+import { checkProxyLogin, loginRequired, streamFetch } from "./uiAuth";
 
 function startServerEvents(
   path: string,
@@ -9,11 +9,13 @@ function startServerEvents(
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let delay = 1000;
+  // A failure burst runs from the first failure to the next open stream.
+  let checked = false;
 
   async function connect() {
     const { signal } = controller;
     try {
-      const response = await apiFetch(path, {
+      const response = await streamFetch(path, {
         headers: { Accept: "text/event-stream" },
         cache: "no-store",
         signal,
@@ -25,6 +27,7 @@ function startServerEvents(
       }
 
       delay = 1000;
+      checked = false;
       if (signal.aborted) return;
       open();
       let buffer = "";
@@ -53,6 +56,11 @@ function startServerEvents(
 
     if (signal.aborted) return;
     disconnect?.();
+    if (!checked) {
+      checked = true;
+      await checkProxyLogin();
+      if (signal.aborted) return;
+    }
     timer = setTimeout(connect, delay);
     delay = Math.min(delay * 2, 5000);
   }
