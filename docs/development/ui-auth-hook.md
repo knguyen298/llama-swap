@@ -137,6 +137,11 @@ token opens one request at most.
 
 - A client that reaches llama-swap without the login proxy. It can fake the
   browser headers, get `operator` and make tokens.
+- DNS rebinding. The hook does not check `Host`. If a browser can reach
+  llama-swap without the proxy, for example on the local network, a web
+  page can point its own host name at llama-swap's address. Its requests
+  are then same-origin, so they get `operator`. The proxy requirement that
+  only the proxy reaches llama-swap prevents this.
 - Malware in the user's browser. It also holds the proxy's login cookie.
 - The proxy's own login cookie. The proxy controls its lifetime and logout.
 
@@ -392,6 +397,12 @@ After a hook allows a request with `CredentialUIToken`, the middleware also
 removes `Authorization` from the handler's copy. Captures already redact
 `Authorization` and `Cookie`.
 
+Only `Cookie` and the token's `Authorization` are removed. Identity headers
+that the login proxy adds, such as `Remote-User`, `Cf-Access-Jwt-Assertion`
+or `X-Forwarded-Access-Token`, still reach local model servers, peers and
+upstream apps, as in upstream. Captures record them too. An admin who does
+not want model servers to see them removes them in the proxy.
+
 Upstream apps that depend on their own cookies do not work with the hook in
 the configuration. The guide says so next to `upstreamApps`.
 
@@ -521,7 +532,8 @@ go through `apiFetch`. Each step of the agent loop gets its own token.
 The admin must make sure that:
 
 - Only the login proxy can reach llama-swap. This includes every published
-  port.
+  port, and browsers on the local network. Without this rule, DNS rebinding
+  gives a web page `operator`, because the hook does not check `Host`.
 - A proxy route that skips the login covers only model paths, such as
   `/v1/` and `/sdapi/`, or requires a key. A route that skips the login for
   `/api/` gives `operator` to anyone.
