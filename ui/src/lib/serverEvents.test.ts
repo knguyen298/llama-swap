@@ -7,6 +7,7 @@ let serverEvents: typeof import("./serverEvents");
 
 const fetchMock = vi.fn<typeof fetch>();
 const reload = vi.fn();
+const addEventListener = vi.fn();
 let storage: Map<string, string>;
 let close: (() => void) | undefined;
 
@@ -48,10 +49,12 @@ beforeEach(async () => {
   vi.useFakeTimers();
   fetchMock.mockReset();
   reload.mockReset();
+  addEventListener.mockReset();
   storage = new Map();
   vi.stubGlobal("fetch", fetchMock);
   vi.stubGlobal("window", {
     location: { pathname: "/ui/", origin: "http://swap.test", reload },
+    addEventListener,
     sessionStorage: {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => storage.set(key, value),
@@ -117,6 +120,29 @@ describe("event stream failures after none mode", () => {
     expect(sessionCalls()).toBe(1);
     expect(reload).not.toHaveBeenCalled();
     expect(get(uiAuth.proxyLogin)).toBe("stuck");
+  });
+});
+
+describe("event stream failures while offline", () => {
+  it("does not reload, and checks again when the network returns", async () => {
+    await enterNoneMode();
+    vi.stubGlobal("navigator", { onLine: false });
+    fetchMock.mockImplementation(() => Promise.reject(new TypeError("Failed to fetch")));
+
+    await runStream(3);
+    expect(sessionCalls()).toBe(1);
+    expect(reload).not.toHaveBeenCalled();
+    expect(storage.has(uiAuth.reloadStampKey)).toBe(false);
+    const online = addEventListener.mock.calls.filter(([type]) => type === "online");
+    expect(online).toHaveLength(1);
+
+    vi.stubGlobal("navigator", { onLine: true });
+    fetchMock.mockImplementation((input) => isSession(input) ? Promise.resolve(noneSession(204)) : new Promise(() => {}));
+    online[0]![1]();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionCalls()).toBe(2);
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(uiAuth.proxyLogin)).toBe("");
   });
 });
 
