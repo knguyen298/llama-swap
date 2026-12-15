@@ -614,6 +614,11 @@ The `mode` setting leaves room for other ways to know the user:
 | Token logic in `apiFetch` | No call site changes, and no new call can miss the token. |
 | Upstream app pages off by default | They give model access with no token. The admin turns them on with `upstreamApps`. |
 | Script routes unchanged for non-browser clients | They keep upstream's behavior. |
+| Reload on a failed session check in `none` mode | The key sign-in is off, so the key form cannot help. A reload sends the browser through the proxy's login. The 30-second guard stops a loop when the proxy is misconfigured. |
+| Mode header on every session response with the hook | The UI must know the mode when the check fails, or it shows the key form. |
+| Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` would go with every request. |
+| Random token names | A counter shows how many tokens the server made. |
+| No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens exist to keep closed. |
 
 ## Fit with the maintainer's standard
 
@@ -812,12 +817,18 @@ request sends.
 | The same request again | the same token | 401 |
 | `GET /v1/models` | a token made for `/v1/chat/completions` | 401 |
 | `POST /v1/chat/completions` | a token older than 120 seconds | 401 |
+| `GET /api/ui/session` | none | 401 with `X-Llama-Swap-UI-Auth: none` |
+| `GET /api/ui/session` | `Sec-Fetch-Site: same-origin` | 204 with `X-Llama-Swap-UI-Auth: none` |
+| `POST /api/ui/token` for `GET /v1/realtime`, `"prefix": "/llama-swap"` | `Sec-Fetch-Site: same-origin` | 200, cookie `Path=/llama-swap/v1/realtime` |
+| `POST /api/ui/token` for `GET /v1/realtime`, no prefix | `Sec-Fetch-Site: same-origin` | 200, cookie `Path=/v1/realtime` |
+| `POST /api/ui/token`, `"prefix": "/a/../b"` | `Sec-Fetch-Site: same-origin` | 400 |
 
 Then remove the hook from the configuration and run the same requests. Each
 request without a key gets a 401, and the token route returns 404. The one
 exception is the keyless `POST /api/ui/session`: upstream's sign-in check
 refuses a sign-in without a Bearer key with a 403 before the hook chain
-runs.
+runs. No response carries `X-Llama-Swap-UI-Auth`. A list with `uiAuth` and
+`allow` fails `-validate` with `cannot be used with allow`.
 
 ### Manual tests in a browser
 
