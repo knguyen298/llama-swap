@@ -17,11 +17,25 @@ import (
 
 // TestServer_RouteAccess pins which grant each route needs. A new route must
 // be added here, which makes choosing its grant part of reviewing it.
+//
+// It runs once without auth hooks, as upstream does, and once with a uiAuth
+// hook, which adds the token route.
 func TestServer_RouteAccess(t *testing.T) {
-	// The uiAuth hook adds the token route, so the table lists it too.
-	s := newTestServerWithConfig(config.Config{Auth: []config.AuthHook{
-		{Use: config.AuthHookUIAuth, Settings: &config.AuthUIAuthSettings{Mode: config.UIAuthModeNone}},
-	}}, newStubRouter(nil, ""), newStubRouter(nil, ""))
+	for _, uiAuth := range []bool{false, true} {
+		name := "without uiAuth"
+		cfg := config.Config{}
+		if uiAuth {
+			name = "with uiAuth"
+			cfg.Auth = []config.AuthHook{
+				{Use: config.AuthHookUIAuth, Settings: &config.AuthUIAuthSettings{Mode: config.UIAuthModeNone}},
+			}
+		}
+		t.Run(name, func(t *testing.T) { checkRouteAccess(t, cfg, uiAuth) })
+	}
+}
+
+func checkRouteAccess(t *testing.T, cfg config.Config, uiAuth bool) {
+	s := newTestServerWithConfig(cfg, newStubRouter(nil, ""), newStubRouter(nil, ""))
 	t.Cleanup(func() { s.store.Close() })
 
 	const (
@@ -54,7 +68,6 @@ func TestServer_RouteAccess(t *testing.T) {
 		"/audiocpp/{audioCppPath...}": upstream,
 
 		"/api/ui/session":                    operator,
-		"POST /api/ui/token":                 operator,
 		"GET /logs":                          operator,
 		"GET /logs/stream":                   operator,
 		"GET /logs/stream/{logMonitorID...}": operator,
@@ -94,6 +107,11 @@ func TestServer_RouteAccess(t *testing.T) {
 	}
 	for _, path := range modelGetRoutes {
 		want["GET "+path] = inference
+	}
+	if uiAuth {
+		want["POST "+uiTokenPath] = operator
+	} else {
+		assert.NotContains(t, s.routeAccess, "POST "+uiTokenPath, "the token route exists only with a uiAuth hook")
 	}
 
 	for pattern, got := range s.routeAccess {

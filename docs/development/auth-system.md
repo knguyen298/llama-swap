@@ -494,7 +494,8 @@ Example: a hook named `myHook` with a `path` setting.
   `s.routes()` must also set `s.authHooks = mustAuthHooks(s.cfg)`
   (`internal/server/server_test.go`). Otherwise the old chain keeps running.
 - `POST /api/ui/token` exists only with a `uiAuth` hook, so
-  `TestServer_RouteAccess` builds its server with one. `uiAuthServer` in
+  `TestServer_RouteAccess` runs once without hooks and once with one.
+  `uiAuthServer` in
   `internal/server/ui_token_test.go` builds a server with `uiAuth` and
   `apiKeys`.
 - `stubHook` in `internal/server/auth_test.go` returns a fixed decision or

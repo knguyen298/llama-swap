@@ -691,6 +691,11 @@ auth:
 - Two requests with one token at the same time: exactly one passes.
 - An unknown Bearer value returns Deny, and the next hook still runs.
 - Expired tokens leave the table on the next mint or lookup.
+- A token that expires after `take` finds it, and before `allowToken`
+  checks it, returns Deny. The test steps the clock between the two.
+- A token sent as the password in `Authorization: Basic` returns Deny and
+  stays in the table.
+- Token names are `ui-token-` and 16 hex characters, and do not repeat.
 - `upstreamApps` adds `upstream` and `models`.
 - Constructor and `Validate` errors: an unknown mode, an empty or bad
   pattern.
@@ -706,11 +711,31 @@ auth:
   returns 403.
 - The token route refuses an API key with `operator`. It refuses a path
   without the `inference` grant, and an upstream path deeper than
-  `/upstream/<model>/`. If the token table is full, it answers 429.
+  `/upstream/<model>/`, also one that ends in `/`, such as
+  `/upstream/m1/v1/`. If the token table is full, it answers 429.
+- The token route refuses a prefix that is not clean with a 400. The
+  realtime cookie path is the prefix plus `/v1/realtime`, and
+  `/v1/realtime` with an empty prefix, whatever the `Referer` says.
+- A token sent as a Basic password gets a 401.
 - A token request reaches a test model server without `Authorization` or
-  `Cookie`. The same holds for a test peer.
-- The realtime token cookie opens one WebSocket. A cross-origin WebSocket
-  with the cookie gets a 401.
+  `Cookie`. Through a real peer hop (`router.NewPeer` and a test peer
+  server), it arrives without `Authorization`, `X-API-Key`, `Cookie` or
+  `Origin`, and with `Remote-User`.
+- Over a real WebSocket handshake (`httptest.NewServer` and
+  `github.com/coder/websocket`), the realtime token cookie opens one
+  connection. A second handshake with the same cookie gets a 403. A
+  cross-origin handshake with the cookie gets a 401, and the cookie is
+  spent.
+- With `upstreamApps: true`, a keyless same-origin request opens
+  `/upstream/<model>/` for a model in `models`, and gets a 403 for another
+  model. Model routes still answer 403.
+- A token for a model outside `models` gets a 403, also for a peer model
+  and a Load token.
+- After a config reload (a new chain), open tokens and the realtime cookie
+  no longer work.
+- `GET /api/ui/session` sends `X-Llama-Swap-UI-Auth: none` with the hook,
+  also on a 401. Without the hook it never sends the header, also not on a
+  204 with a session cookie.
 - A stale `llama-swap-ui-session` cookie with a valid key does not change
   the result of a keyless same-origin request.
 - `POST /api/ui/session` returns 404 with the hook.
@@ -719,12 +744,11 @@ auth:
   `internal/config`.)
 - The in-flight entry of a token request has `auth_subject`. The entry of a
   key request has none.
-- `TestServer_RouteAccess` lists `POST /api/ui/token`.
+- `TestServer_RouteAccess` runs without the hook, where
+  `POST /api/ui/token` is absent, and with the hook, where it lists it.
 - A Load token for a model ID with a space opens `/upstream/<model>/`.
 - The token route logs each new token with its name and client address.
 - Without the hook, every existing auth test passes with no change.
-  `TestServer_RouteAccess` builds its server with a `uiAuth` hook, so that
-  the token route is in the table.
 
 UI:
 
