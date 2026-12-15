@@ -1,8 +1,7 @@
 # Design: the uiAuth hook
 
 Status: built on the fork's `feat/ui-auth` branch. It replaced the
-`-listen-ui` flag and the top-level `uiAuth` key. `auth-system.md` maps the
-code.
+`-listen-ui` flag. `auth-system.md` maps the code.
 
 ## Summary
 
@@ -199,8 +198,6 @@ auth:
 - The list can hold at most one `uiAuth` hook, in any position before
   `allow`. With `-config-dir`, the files join in name order, and the rule
   applies to the joined list.
-- The old top-level `uiAuth` key fails configuration load. The error says
-  that `uiAuth` is now a hook in the `auth` list.
 
 ## How the hook decides
 
@@ -590,16 +587,14 @@ decision:
 - The Tailcat rule in configuration load.
 - `SameOriginUIRequest` in `internal/swaputil`.
 - The `auth_subject` metadata in `inflightTracker.Add`.
-- The configuration error for the old top-level `uiAuth` key.
 - The token logic in `apiFetch` and the realtime change in the UI.
 
 ## Removed from the fork
 
 - The `-listen-ui` flag, `listen_ui.go` and `internal/server/listen_ui.go`,
   and the `LLAMA_SWAP_LISTEN_UI` docker variable.
-- The top-level `uiAuth` key, `EffectiveUIAuth()`, `uiAuthHooks`,
-  `auth.NewHooksFor`, and the `uiAuth` `$ref` in
-  `docs/config-schema.json`.
+- `EffectiveUIAuth()`, `uiAuthHooks`, `auth.NewHooksFor`, and the
+  `uiAuth` `$ref` in `docs/config-schema.json`.
 - `ServeUIHTTP`, the UI context mark, `refuseCrossOriginWebSocket`, and the
   main-port 404 for `/ui/`. The same-origin test on the token cookie covers
   cross-origin WebSockets.
@@ -607,15 +602,10 @@ decision:
   architecture bullets for `listen_ui.go` and `EffectiveUIAuth`.
 - The guide section on `-listen-ui`.
 
-Configuration change for users of `v282-combined`:
+Configuration for users of `v282-combined`, on one port with no
+`-listen-ui`:
 
 ```yaml
-# before (two ports, -listen-ui 0.0.0.0:8081)
-apiKeys: ["sk-..."]
-uiAuth:
-  - use: allow
-
-# after (one port, no -listen-ui)
 auth:
   - use: uiAuth
     settings:
@@ -650,7 +640,7 @@ auth:
 
 `internal/config`: `settings` decode and errors, two `uiAuth` hooks refused
 (also across `-config-dir` files), `uiAuth` with `tailcat.admin: true`
-refused, the old top-level `uiAuth` key refused, schema cases in
+refused, schema cases in
 `TestConfig_SchemaChecksAuthHooks`.
 
 `internal/server`:
