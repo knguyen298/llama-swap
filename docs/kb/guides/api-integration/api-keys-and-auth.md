@@ -257,7 +257,8 @@ What changes with the hook:
   `/audiocpp/` to the web UI. These pages then get model access without a
   token. Upstream apps that need their own cookies do not work.
 
-The list can hold one `uiAuth` hook, anywhere before `allow`.
+The list can hold one `uiAuth` hook, in any position. It cannot hold
+`allow` as well, because `allow` lets every request in without a key.
 
 ### Proxy setup
 
@@ -307,7 +308,8 @@ http:
   not pass through the login proxy.
 - **An upstream app link returns `403`.** Set `upstreamApps: true`.
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
-  `only one uiAuth hook is allowed`.
+  `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
+  `allow` fail with `cannot be used with allow`.
 
 Each new token is logged at info level with its name, such as
 `ui-token-41`. The in-flight list shows the same name as `auth_subject` on

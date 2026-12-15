@@ -95,6 +95,7 @@ func TestConfig_AuthLoadErrors(t *testing.T) {
 		{"uiAuth unknown setting", "auth:\n  - use: uiAuth\n    settings: {mode: none, upstream: true}\n", "field upstream not found"},
 		{"two uiAuth hooks", "auth:\n  - use: uiAuth\n    settings: {mode: none}\n  - use: uiAuth\n    settings: {mode: none}\n", "auth[1] (uiAuth): only one uiAuth hook is allowed"},
 		{"uiAuth after allow", "auth:\n  - use: allow\n  - use: uiAuth\n    settings: {mode: none}\n", "auth[0] (allow): must be the last hook"},
+		{"uiAuth with allow", "auth:\n  - use: uiAuth\n    settings: {mode: none}\n  - use: allow\n", "auth[0] (uiAuth): cannot be used with allow"},
 		{"uiAuth with tailcat admin", "auth:\n  - use: uiAuth\n    settings: {mode: none}\ntailcat:\n  admin: true\n", "auth[0] (uiAuth): cannot be used with tailcat.admin: true"},
 	}
 	for _, tt := range tests {
@@ -157,4 +158,8 @@ func TestConfig_AuthUIAuthAcrossConfigDir(t *testing.T) {
 	cfg, err := LoadConfigSources("", dir)
 	require.NoError(t, err)
 	assert.Equal(t, []AuthHookName{AuthHookUIAuth, AuthHookAPIKeys}, []AuthHookName{cfg.Auth[0].Use, cfg.Auth[1].Use})
+
+	write("30-allow.yaml", "auth:\n  - use: allow\n")
+	_, err = LoadConfigSources("", dir)
+	assert.ErrorContains(t, err, "auth[0] (uiAuth): cannot be used with allow")
 }
