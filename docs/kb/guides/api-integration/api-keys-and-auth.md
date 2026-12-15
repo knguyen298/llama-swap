@@ -317,6 +317,10 @@ http:
 - **An upstream app link returns `403`.** Set `upstreamApps: true`.
 - **The proxy login ends while the UI is open.** The UI reloads the page,
   so the proxy asks for a login again. It never shows the key form.
+- **The UI does not reload after the login ends.** The proxy sends its
+  login page as a `200` answer, with no redirect and no `401`. The UI
+  cannot tell that answer from a real one. Set the proxy to redirect or to
+  answer `401`.
 - **"Could not reach the UI after logging in. Your proxy may be
   misconfigured."** The UI reloaded less than 30 seconds ago and still gets
   a login page or a `401` from `/api/ui/session`. Check that the proxy sends
