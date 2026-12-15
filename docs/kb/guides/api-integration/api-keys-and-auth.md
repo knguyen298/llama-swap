@@ -494,6 +494,12 @@ http:
 - **`uiAuth` with `tailcat.admin: true`** fails to load. Tailcat clients do
   not pass through the login proxy.
 - **An upstream app link returns `403`.** Set `upstreamApps: true`.
+- **The proxy login ends while the UI is open.** The UI reloads the page,
+  so the proxy asks for a login again. It never shows the key form.
+- **"Could not reach the UI after logging in. Your proxy may be
+  misconfigured."** The UI reloaded less than 30 seconds ago and still gets
+  a login page or a `401` from `/api/ui/session`. Check that the proxy sends
+  `/api/` to llama-swap after the login and keeps `Host`.
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
   `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
   `allow` fail with `cannot be used with allow`.

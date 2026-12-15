@@ -1,5 +1,5 @@
 import { get, writable } from "svelte/store";
-import { apiUrl } from "./apiPath";
+import { apiUrl, mountPrefix } from "./apiPath";
 import { incognito } from "../stores/incognito";
 
 const sessionPath = "/api/ui/session";
@@ -9,6 +9,7 @@ const sessionHeader = "X-Llama-Swap-Session";
 // UI makes in the background never keep a session alive.
 const renewHeader = "X-Llama-Swap-Renew";
 const tokenPath = "/api/ui/token";
+const modeHeader = "X-Llama-Swap-UI-Auth";
 const needsLogin = writable(false);
 export const loginRequired = { subscribe: needsLogin.subscribe };
 // True while the UI runs on a browser session it can end, as opposed to no
@@ -36,6 +37,76 @@ export function uiAuthMode(): string {
   return authMode;
 }
 
+// In none mode a failed session check means that the login proxy's login
+// ended. The UI then reloads the page, so the browser goes through the
+// proxy's login again. "reloading" means that the reload has started.
+// "stuck" means that a reload happened less than reloadGuardMs ago and the
+// check still fails, so the proxy is likely misconfigured.
+export type ProxyLoginState = "" | "reloading" | "stuck";
+const proxyLoginState = writable<ProxyLoginState>("");
+export const proxyLogin = { subscribe: proxyLoginState.subscribe };
+export const reloadStampKey = "llama-swap-ui-auth-reload";
+export const reloadGuardMs = 30_000;
+
+function lastReload(): number {
+  try {
+    return Number(window.sessionStorage.getItem(reloadStampKey)) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function reloadedRecently(): boolean {
+  const last = lastReload();
+  return last > 0 && Date.now() - last < reloadGuardMs;
+}
+
+// A page that reloaded for the proxy login has lost the mode it had. A
+// recent reload stamp says that it was in none mode.
+function proxyLoginExpected(): boolean {
+  return authMode === "none" || (typeof window !== "undefined" && reloadedRecently());
+}
+
+function reloadForProxyLogin(): void {
+  if (typeof window === "undefined" || get(proxyLoginState) !== "") return;
+  let stamped = false;
+  if (!reloadedRecently()) {
+    try {
+      window.sessionStorage.setItem(reloadStampKey, String(Date.now()));
+      stamped = true;
+    } catch {
+      // Without the stamp the loop guard cannot work, so do not reload.
+    }
+  }
+  if (!stamped) {
+    proxyLoginState.set("stuck");
+    return;
+  }
+  proxyLoginState.set("reloading");
+  window.location.reload();
+}
+
+// A login proxy answers an expired login with a redirect to its login page.
+// fetch follows it, or hides it when it goes to another origin.
+function redirectedByProxy(response: Response): boolean {
+  return response.redirected || response.type === "opaque" || response.type === "opaqueredirect";
+}
+
+// The token route did not answer with a token, so the login proxy did.
+function proxyLoginFailure(): Response {
+  reloadForProxyLogin();
+  return new Response("The login proxy answered in place of llama-swap.", { status: 401 });
+}
+
+async function readToken(response: Response): Promise<string | undefined> {
+  try {
+    const body = (await response.json()) as { token?: unknown } | null;
+    return typeof body?.token === "string" && body.token !== "" ? body.token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // The path the server binds a token to: rooted, encoded as the browser sends
 // it, without the query string or the mount prefix.
 function tokenBinding(path: string): string {
@@ -45,20 +116,29 @@ function tokenBinding(path: string): string {
 
 /**
  * Gets a one-use token for the next request with method and path. The
- * server also sets the token as a cookie for GET /v1/realtime. Returns the
- * token, or the token route's response when it fails.
+ * server also sets the token as a cookie for GET /v1/realtime, under the
+ * mount prefix. Returns the token, or the token route's response when it
+ * fails. When the login proxy answers in place of the token route, it
+ * reloads the page for the proxy login and returns a 401 response.
  */
 export async function mintUIToken(method: string, path: string, signal?: AbortSignal | null): Promise<string | Response> {
+  if (get(proxyLoginState) !== "") return proxyLoginFailure();
   const response = await fetchUI(tokenPath, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ method: method.toUpperCase(), path: tokenBinding(path) }),
+    body: JSON.stringify({ method: method.toUpperCase(), path: tokenBinding(path), prefix: mountPrefix() }),
     cache: "no-store",
     signal,
   });
+  if (redirectedByProxy(response)) return proxyLoginFailure();
+  if (response.status === 404) {
+    // A config reload removed the uiAuth hook. The session check then
+    // leaves none mode.
+    if (typeof window !== "undefined") await recheckSession(signal);
+    return response;
+  }
   if (!response.ok) return response;
-  const { token } = (await response.json()) as { token: string };
-  return token;
+  return (await readToken(response)) ?? proxyLoginFailure();
 }
 
 function needsToken(path: string): boolean {
@@ -104,14 +184,15 @@ export async function apiFetch(path: string, init?: RequestInit): Promise<Respon
     response = await fetchWithToken(path, init);
     // A token can expire while the browser holds the request in its queue,
     // and a config reload drops every open token.
-    if (response.status === 401 && canResend(init?.body)) {
+    if (response.status === 401 && canResend(init?.body) && get(proxyLoginState) === "") {
       await response.body?.cancel();
       response = await fetchWithToken(path, init);
     }
   } else {
     response = await fetchUI(path, init);
   }
-  if (typeof window !== "undefined" && revision === sessionRevision && isAuthRejection(response)) {
+  if (typeof window !== "undefined" && revision === sessionRevision && isAuthRejection(response) &&
+    get(proxyLoginState) === "") {
     await recheckSession(init?.signal);
   }
   return response;
@@ -153,8 +234,11 @@ let signingOut = false;
 let renewedSessions = 0;
 
 /**
- * Probes the browser session. With renew, the server also extends it; only
- * someone using the UI should ask for that.
+ * Probes the browser session and reads the uiAuth mode. With renew, the
+ * server also extends the session; only someone using the UI should ask for
+ * that. In none mode a check that fails with 401 or 403, or that the login
+ * proxy redirected, reloads the page for the proxy login and never asks for
+ * a key.
  */
 export async function checkSession(renew = false): Promise<Response> {
   const revision = sessionRevision;
@@ -171,10 +255,27 @@ export async function checkSession(renew = false): Promise<Response> {
     renewals.add(settled);
     void settled.then(() => renewals.delete(settled));
   }
-  const response = await request;
+  let response: Response;
+  try {
+    response = await request;
+  } catch (error) {
+    // A redirect to a login page on another origin fails as a CORS error.
+    // A renewal that ran past its own deadline says nothing about the login.
+    if (proxyLoginExpected() && !deadline?.signal.aborted) reloadForProxyLogin();
+    throw error;
+  }
+  if (redirectedByProxy(response) && proxyLoginExpected()) {
+    reloadForProxyLogin();
+    return response;
+  }
   // A server error says nothing about the mode, so it keeps the last one.
+  // The server sends the mode on 401 and 403 too.
   if (response.ok || isAuthRejection(response)) {
-    authMode = response.ok && response.headers.get("X-Llama-Swap-UI-Auth") === "none" ? "none" : "";
+    authMode = response.headers.get(modeHeader) === "none" ? "none" : "";
+  }
+  if (authMode === "none" && isAuthRejection(response)) {
+    reloadForProxyLogin();
+    return response;
   }
   const renewed = renew && response.ok && response.headers.get(sessionHeader) === "1";
   if (renewed) renewedSessions++;
@@ -291,4 +392,5 @@ export function acceptSession(): void {
   recheck = undefined;
   signingOut = false;
   needsLogin.set(false);
+  proxyLoginState.set("");
 }

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount, type Snippet } from "svelte";
-  import { KeyRound, Loader2 } from "@lucide/svelte";
+  import { get } from "svelte/store";
+  import { KeyRound, Loader2, ShieldAlert } from "@lucide/svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
-  import { acceptSession, checkSession, isAuthRejection, loginRequired, renewOnActivity, signIn, signedIn } from "$lib/uiAuth";
+  import { acceptSession, checkSession, isAuthRejection, loginRequired, proxyLogin, renewOnActivity, signIn, signedIn } from "$lib/uiAuth";
   import { appTitle, connectionState, initSystemThemeListener, isDarkMode, themeName } from "../stores/theme";
 
   let { children }: { children: Snippet } = $props();
@@ -19,13 +20,16 @@
     unavailable = false;
     try {
       const response = await checkSession(true);
+      // In none mode a failed check reloads the page or shows the proxy
+      // message, never the key form.
+      if (get(proxyLogin) !== "") return;
       if (response.ok) {
         opened = true;
         acceptSession();
       }
       else unavailable = !isAuthRejection(response);
     } catch {
-      unavailable = true;
+      unavailable = get(proxyLogin) === "";
     } finally {
       checking = false;
     }
@@ -70,7 +74,7 @@
   });
 
   $effect(() => {
-    if (checking || unavailable || $loginRequired) {
+    if (checking || unavailable || $loginRequired || $proxyLogin !== "") {
       document.title = $appTitle;
       return;
     }
@@ -92,6 +96,21 @@
     return initSystemThemeListener();
   });
 </script>
+
+{#snippet proxyMessage()}
+  <main class="bg-muted/40 grid min-h-dvh place-items-center px-4 py-8">
+    <section aria-labelledby="proxy-title" class="bg-card text-card-foreground w-full max-w-sm rounded-2xl border p-7 shadow-sm sm:p-8">
+      <div class="bg-muted text-foreground mb-5 grid size-11 place-items-center rounded-xl border">
+        <ShieldAlert class="size-5" aria-hidden="true" />
+      </div>
+      <h1 id="proxy-title" class="text-xl font-semibold tracking-tight">Could not reach the UI</h1>
+      <p class="text-muted-foreground mt-2 text-sm">
+        Could not reach the UI after logging in. Your proxy may be misconfigured.
+      </p>
+      <Button class="mt-6 w-full" onclick={() => location.reload()}>Reload</Button>
+    </section>
+  </main>
+{/snippet}
 
 {#snippet loginForm()}
   <main class="bg-muted/40 grid min-h-dvh place-items-center px-4 py-8">
@@ -137,12 +156,25 @@
 {/snippet}
 
 {#if opened}
-  <div class="contents" hidden={$loginRequired}>
+  <div class="contents" hidden={$loginRequired || $proxyLogin !== ""}>
     {@render children()}
   </div>
 {/if}
 
-{#if checking}
+{#if $proxyLogin === "stuck"}
+  {#if opened}
+    <dialog
+      aria-labelledby="proxy-title"
+      class="bg-background fixed inset-0 m-0 h-full max-h-none w-full max-w-none border-0 p-0"
+      use:openSignIn
+      oncancel={(event) => event.preventDefault()}
+    >
+      {@render proxyMessage()}
+    </dialog>
+  {:else}
+    {@render proxyMessage()}
+  {/if}
+{:else if checking || $proxyLogin === "reloading"}
   <main class="bg-background grid min-h-dvh place-items-center" aria-label="Checking access">
     <Loader2 class="text-muted-foreground size-6 animate-spin" />
   </main>
