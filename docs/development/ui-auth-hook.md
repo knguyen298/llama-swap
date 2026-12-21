@@ -665,7 +665,8 @@ hooks `apiKeys`, `allow` and `anonymous` also set no subject.
 `inflightTracker.Add` in `internal/server/inflight.go` adds the metadata
 entry `client: llama-swap UI` to a token request. It reads the credential
 kind, `CredentialUIToken`, for this. The in-flight table on the Activity
-page shows the entry in its Meta column. Other requests keep their entries
+page has a Meta column. A pointer on its `...` mark opens a tooltip with
+the entry. Other requests keep their entries
 as upstream makes them.
 
 The in-flight ID comes from the counter `nextID` in `inflightTracker.Add`.
@@ -1081,7 +1082,7 @@ The `auth` list is `apiKeys` with `sk-good`, then `uiAuth`.
 | Session changes (`ui_auth.go`) | Ignore the session cookie, stop renewal, answer the sign-in with 404 and send the mode header. | `uiSessions` | The proxy owns the login. A second login path confuses users. The UI needs the mode header to reload in place of the key form. |
 | Order rules (`validateAuthHooks`) | Refuse `uiAuth` above a key hook, `anonymous` above `uiAuth`, and `uiAuth` with `allow` or `tailcat.admin`. | The structure of `validateAuthHooks` | The list reads from the most specific hook to the broadest. Above `uiAuth`, `anonymous` takes the UI's requests. `allow` opens the model routes that the tokens keep closed. |
 | `models` parsing (`Validate`) | Parses each pattern at configuration load. | `grant.Parse` | Upstream reports each error that needs no I/O at configuration load. |
-| In-flight label (`inflight.go`, `ActivityTable.svelte`) | Adds `client: llama-swap UI` to the metadata of a token request. The in-flight table shows it in its Meta column. | `inflightTracker.Add`, `MetaCell` | The admin sees which requests the UI opened with a token. A token request has no subject to show. |
+| In-flight label (`inflight.go`, `ActivityTable.svelte`) | Adds `client: llama-swap UI` to the metadata of a token request. The Meta column of the in-flight table shows it in a tooltip. | `inflightTracker.Add`, `MetaCell` | The admin sees which requests the UI opened with a token. A token request has no subject to show. |
 | Refused-token text (`uiAuth.ts`) | Replaces a 401 for a token with a short text after a good session probe. | `apiFetch`, `recheckSession` | The user sees why the Playground or the Help page failed, with no token details. |
 | UI tokens (`uiAuth.ts`) | The Playground, Help and the Load button get a token before each model request. | `apiFetch` | The model routes need a token with `uiAuth`. |
 | Proxy logout reload | Reloads the page after a request shows that the proxy login ended. | `checkSession` | A browser blocks a login redirect to another domain on a background request. Only a page load reaches the login page. |
@@ -1538,8 +1539,8 @@ Run the same server behind a login proxy:
 6. Push Load on the Models page. The model loads.
 7. Open an upstream app link. It returns 403. Set `upstreamApps: true`, and
    the app opens.
-8. Open the in-flight list during a chat. The Meta column of the request
-   shows `client: llama-swap UI`. With `logLevel: debug`, the llama-swap
+8. Open the in-flight list during a chat. Point at the `...` mark in the
+   Meta column of the request. The tooltip shows `client: llama-swap UI`. With `logLevel: debug`, the llama-swap
    log shows `ui token made for POST /v1/chat/completions`.
 9. Log out of the proxy in another tab, then use the UI. The page reloads
    and the proxy asks for a login. No key form appears.

@@ -606,8 +606,8 @@ http:
   llama-swap after the login and keeps `Host`.
 
 llama-swap logs each new token at debug level with the method and the
-path. The Meta column of the in-flight list shows `client: llama-swap UI`
-on a request that a token opened.
+path. In the in-flight list, the Meta column of a request that a token
+opened has a tooltip with `client: llama-swap UI`.
 
 ## Keep the keys out of the file
 
