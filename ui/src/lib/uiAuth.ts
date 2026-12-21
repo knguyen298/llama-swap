@@ -98,6 +98,14 @@ function redirectedByProxy(response: Response): boolean {
   return response.redirected || response.type === "opaque" || response.type === "opaqueredirect";
 }
 
+/**
+ * Reports a redirected or opaque response after this page has seen none
+ * mode. The login proxy then answered in place of llama-swap.
+ */
+export function loginProxyAnswered(response: Response): boolean {
+  return noneModeSeen && redirectedByProxy(response);
+}
+
 // The token route did not answer with a token, so the login proxy did.
 function proxyLoginFailure(): Response {
   reloadForProxyLogin();
@@ -241,7 +249,7 @@ async function fetchAndCheck(path: string, init: RequestInit | undefined, checkE
   }
   // A redirect from a UI route means that the login proxy answered. A model
   // route is left out: its token check gives a 401 for a used or late token.
-  const proxyAnswered = noneModeSeen && redirectedByProxy(response) && !isModelRoute(path);
+  const proxyAnswered = loginProxyAnswered(response) && !isModelRoute(path);
   if (proxyChecks && typeof window !== "undefined" && revision === sessionRevision &&
     (isAuthRejection(response) || proxyAnswered) && get(proxyLoginState) === "") {
     await recheckSession(init?.signal);

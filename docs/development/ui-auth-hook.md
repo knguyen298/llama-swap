@@ -471,9 +471,6 @@ settle yet. The text gives the current behavior.
   grants of each matching grant hook, as an `anonymous` request does. A
   `keyName(*)` condition matches a token, because its subject is
   `ui-token-...`. Behind a proxy, `sourceIP` sees the proxy's address.
-- The model log view: it calls `apiFetch` in a retry loop. In `none` mode,
-  each thrown retry starts a session check. The event streams start one
-  check per failure burst.
 
 ## UI changes
 
@@ -557,6 +554,16 @@ stream calls `streamFetch`, so `apiFetch` does not also start a check for
 each retry. Without the flag, a stream failure starts no new check, and a
 401 still starts one, as it does today.
 
+The model log view uses the same rule. `streamModelLog` in
+`ui/src/stores/modelLogs.ts` opens `/logs/stream/<model>` with
+`streamFetch`. Upstream's loop there retries a thrown request, a 5xx, a 408
+or a 429 with a wait of 1 to 5 seconds. While the flag is set, the first
+failed attempt of a burst starts one session check, and the next open
+stream ends the burst. A redirected or opaque response counts as a failed
+attempt, because the login proxy sent it. A 401 or a 403 stops the loop,
+as upstream does, so it starts its own check first. Without the flag,
+`streamFetch` works as `apiFetch` does, and the loop starts no check.
+
 Offline: a network drop or a laptop that wakes from sleep also makes
 requests throw. The session check then throws too, and a reload shows the
 browser's error page. So while the flag is set, a session check that throws
@@ -624,8 +631,9 @@ No call site changes.
    `recheckSession`, and `apiFetch` then throws the original error. An
    `AbortError` or a model route does not run it. For a model route, a
    thrown token request runs the check in `mintUIToken`. `streamFetch` is
-   `apiFetch` for the event streams. While the flag is set, it runs no
-   session check, because the stream runs one per failure burst.
+   `apiFetch` for the event streams and the model log view. While the flag
+   is set, it runs no session check, because the caller runs one per
+   failure burst.
 
 The token logic sits in one exported function, `mintUIToken(method, path)`.
 `apiFetch` and the realtime page both call it. It returns the token. If the
@@ -766,6 +774,7 @@ The `mode` setting leaves room for other ways to know the user:
 | A thrown token request starts a session check after `none` | The token route is a UI route, so a login proxy redirects it as it redirects other UI routes. The Playground and the realtime page reach the proxy first through this route. |
 | No reload for a thrown session check while the browser is offline | A reload while offline shows the browser's error page, and the UI is lost. The check runs again on the `online` event. The browser stays online for a blocked cross-origin redirect, so that case still reloads. |
 | One session check per event stream failure burst | The stream connects again every 1 to 5 seconds. One check per burst finds an ended login without one request per retry. |
+| The model log view keeps upstream's retry loop and adds the burst check to it | The loop already retries with its own waits, so no second retry logic is needed. The check runs in the loop's failure path, before the wait. The loop's failure count does not mark the burst, because a stream that opens and then breaks does not reset it. So a flag marks the burst, as in `serverEvents.ts`. The loop uses `streamFetch`, because `apiFetch` starts a check for each thrown retry. |
 | No reload for a login page sent as 200 | A 200 answer looks like success. The UI cannot tell it from a real answer without a check on every response. The token route is the exception, because its answer must hold a token. |
 | Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` goes with every request. |
 | Random token names | A counter shows how many tokens the server made. |
@@ -983,6 +992,13 @@ UI:
   and a redirect, each over several retries. A stream that opens and drops
   starts a new check. Without `none` mode, a thrown `fetch` or a 502 starts
   no check, and a 401 shows the key form.
+- In `modelLogsSession.test.ts`, after `none` mode, a burst of model log
+  failures starts one session check. The test covers a thrown `fetch`, a
+  502 and a redirect, each over several retries. After a stream opens, a
+  new failure starts a new check. A 401 starts one check and stops the
+  loop. A failed check reloads once. Without `none` mode, a thrown
+  `fetch`, a 502 or a redirect starts no check, and a 401 shows the key
+  form.
 - The loop guard stops a second reload within 30 seconds, also on a fresh
   page that sees `none` mode again.
 - A renewing session check that runs past its own 10-second deadline does
