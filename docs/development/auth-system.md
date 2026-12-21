@@ -87,7 +87,8 @@ auth:
 - `validateAuth` (called from `LoadConfigFromReader`) checks: not both
   `apiKeys` and `auth`; `auth: []` is an error; settings present exactly when
   the hook has a settings type; each `Settings.Validate()`; `allow` is last;
-  at most one `uiAuth`, and not with `allow` or `tailcat.admin: true`.
+  at most one `uiAuth`, not with `allow` or `tailcat.admin: true`, and no
+  `anonymous` before it.
   Errors look like `auth[1] (apiKeys): settings.keys[0]: ...`.
 - Macros and `${env.*}` are expanded before decoding, so settings values can
   use them with no extra code.
@@ -317,7 +318,7 @@ code.
   - `inflightTracker.Add` copies the subject into `Metadata` as
     `auth_subject`, only for `CredentialUIToken`.
   - `validateAuthHooks` allows at most one `uiAuth`, and refuses it with
-    `allow` or `tailcat.admin: true`.
+    `allow`, with `tailcat.admin: true`, or after an `anonymous` hook.
 
 ## Grants
 

@@ -453,8 +453,27 @@ What changes with the hook:
   `/audiocpp/` to the web UI. These pages then get model access without a
   token. Upstream apps that need their own cookies do not work.
 
-The list can hold one `uiAuth` hook, in any position. It cannot hold
-`allow` as well, because `allow` lets every request in without a key.
+The list can hold one `uiAuth` hook. It cannot hold `allow` as well,
+because `allow` lets every request in without a key. An `anonymous` hook
+must come after `uiAuth`.
+
+**Warning: `anonymous` after `uiAuth` with the `inference` grant opens the
+model routes to requests without a key.** `uiAuth` passes on each request
+without a key that does not come from the UI's own page, such as a `curl`
+call. `anonymous` then lets it in with its grants:
+
+```yaml
+auth:
+  - use: uiAuth
+    settings:
+      mode: none
+  - use: apiKeys
+    settings:
+      keys: ["${env.LLAMA_SWAP_KEY}"]
+  - use: anonymous    # anyone who reaches llama-swap can use small-model
+    settings:
+      grants: [inference, {model: small-model}]
+```
 
 ### Proxy setup
 
@@ -523,11 +542,10 @@ http:
   grants to the web UI's requests and tokens. A request with fake browser
   headers counts as a web UI request, so it gets them too. A
   `keyName(*)` condition matches a token, because each token has a name.
-- **`anonymous` with `uiAuth`.** The first hook that allows a request
-  wins. With `anonymous` before `uiAuth`, `anonymous` takes every request
-  without a key, the web UI's too. The web UI then gets `403`. With
-  `anonymous` after `uiAuth`, a request without a key and without browser
-  headers gets the grants of `anonymous`, model access included.
+- **`auth[0] (anonymous): must come after uiAuth`.** Before `uiAuth`,
+  `anonymous` takes every request without a key, the web UI's too. Move
+  `anonymous` below `uiAuth`. The schema cannot check this order, so only
+  config loading and `-validate` report it.
 
 Each new token is logged at info level with a random name, such as
 `ui-token-3f9a1c2e7b04d851`. The in-flight list shows the same name as `auth_subject` on

@@ -112,6 +112,9 @@ func TestConfig_AuthLoadErrors(t *testing.T) {
 		{"uiAuth after allow", "auth:\n  - use: allow\n  - use: uiAuth\n    settings: {mode: none}\n", "auth[0] (allow): must be the last hook"},
 		{"uiAuth with allow", "auth:\n  - use: uiAuth\n    settings: {mode: none}\n  - use: allow\n", "auth[0] (uiAuth): cannot be used with allow"},
 		{"uiAuth with tailcat admin", "auth:\n  - use: uiAuth\n    settings: {mode: none}\ntailcat:\n  admin: true\n", "auth[0] (uiAuth): cannot be used with tailcat.admin: true"},
+		{"anonymous before uiAuth", "auth:\n  - use: anonymous\n  - use: uiAuth\n    settings: {mode: none}\n", "auth[0] (anonymous): must come after uiAuth"},
+		{"first anonymous before uiAuth", "auth:\n  - use: apiKeys\n    settings: {keys: [k1]}\n  - use: anonymous\n  - use: anonymous\n  - use: uiAuth\n    settings: {mode: none}\n", "auth[1] (anonymous): must come after uiAuth"},
+		{"anonymous on both sides of uiAuth", "auth:\n  - use: anonymous\n  - use: uiAuth\n    settings: {mode: none}\n  - use: anonymous\n", "auth[0] (anonymous): must come after uiAuth"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -159,6 +162,20 @@ tailcat:
 	assert.Equal(t, &AuthUIAuthSettings{Mode: UIAuthModeNone}, cfg.Auth[0].Settings)
 }
 
+func TestConfig_AuthUIAuthThenAnonymous(t *testing.T) {
+	cfg, err := LoadConfigFromReader(strings.NewReader(`
+auth:
+  - use: uiAuth
+    settings: {mode: none}
+  - use: apiKeys
+    settings: {keys: [k1]}
+  - use: anonymous
+    settings: {grants: [inference, {model: small}]}
+`))
+	require.NoError(t, err)
+	assert.Equal(t, []AuthHookName{AuthHookUIAuth, AuthHookAPIKeys, AuthHookAnonymous}, []AuthHookName{cfg.Auth[0].Use, cfg.Auth[1].Use, cfg.Auth[2].Use})
+}
+
 func TestConfig_AuthUIAuthAcrossConfigDir(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, content string) {
@@ -177,4 +194,13 @@ func TestConfig_AuthUIAuthAcrossConfigDir(t *testing.T) {
 	write("30-allow.yaml", "auth:\n  - use: allow\n")
 	_, err = LoadConfigSources("", dir)
 	assert.ErrorContains(t, err, "auth[0] (uiAuth): cannot be used with allow")
+	require.NoError(t, os.Remove(filepath.Join(dir, "30-allow.yaml")))
+
+	write("30-anonymous.yaml", "auth:\n  - use: anonymous\n")
+	_, err = LoadConfigSources("", dir)
+	require.NoError(t, err)
+
+	write("05-anonymous.yaml", "auth:\n  - use: anonymous\n")
+	_, err = LoadConfigSources("", dir)
+	assert.ErrorContains(t, err, "auth[0] (anonymous): must come after uiAuth")
 }

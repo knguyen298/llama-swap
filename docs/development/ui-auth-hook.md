@@ -218,11 +218,19 @@ auth:
   an empty list (`models: []`), because a reader can take it as "no models"
   or as "every model".
   The hook constructor parses each pattern with `internal/auth/grant`.
-- The list can hold at most one `uiAuth` hook, in any position.
+- The list can hold at most one `uiAuth` hook.
   Configuration load refuses a list with both `uiAuth` and `allow`, because
-  `allow` opens the model routes to keyless requests. With `-config-dir`,
-  the files join in name order, and both rules apply to the joined list.
-  The schema checks the `allow` rule in one file.
+  `allow` opens the model routes to keyless requests. It also refuses an
+  `anonymous` hook before `uiAuth`, with
+  `auth[N] (anonymous): must come after uiAuth`. With `-config-dir`,
+  the files join in name order, and the rules apply to the joined list.
+  The schema checks the `allow` rule in one file. It does not check the
+  `anonymous` rule, because a draft-07 schema cannot compare the positions
+  of two items in a list.
+- An `anonymous` hook after `uiAuth` is allowed. It gets each request that
+  `uiAuth` passes on: a keyless request without browser headers, or a
+  cross-site one. If `anonymous` gives `inference`, such a request reaches
+  the model routes with no key and no token.
 
 ## How the hook decides
 
@@ -458,12 +466,6 @@ routes to such a request (see "Open points from v285").
 These upstream features meet the hook in ways that this design does not
 settle yet. The text gives the current behavior.
 
-- `anonymous`: configuration load accepts it with `uiAuth`. The first hook
-  that allows a request wins. If `anonymous` comes first, it takes every
-  keyless request. The UI then gets only the grants of `anonymous`, and the
-  realtime token cookie is never read. If `anonymous` comes after `uiAuth`
-  and gives `inference`, a keyless request without browser headers reaches
-  the model routes. That is the case that the `allow` rule refuses.
 - Grant hooks: they also run for `CredentialUI` and `CredentialUIToken`
   requests. A keyless request with fake browser headers then gets the
   grants of each matching grant hook, as an `anonymous` request does. A
@@ -768,6 +770,7 @@ The `mode` setting leaves room for other ways to know the user:
 | Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` goes with every request. |
 | Random token names | A counter shows how many tokens the server made. |
 | No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens exist to keep closed. |
+| `anonymous` must come after `uiAuth` | The first hook that allows a request wins. Before `uiAuth`, `anonymous` takes every keyless request, so the UI gets only its grants and the realtime token cookie is never read. After `uiAuth`, `anonymous` gets only the requests that `uiAuth` passes on. The admin chooses its grants. With `inference`, keyless clients reach the model routes, as the guide says. |
 | UI requests and tokens get `allowHeaderFlag: no-capture` | Without the grant, the middleware removes the Incognito header, and Incognito has no effect. The flag only keeps a request out of the capture store. It gives no access. The hook gives no other flag, because the UI sends no other flag. |
 
 ## Fit with the maintainer's standard
@@ -802,8 +805,8 @@ decision:
 - `auth.UITokens(hooks)`: finds the `uiAuth` hook through the unexported
   `namedHook` wrapper. The token route uses it to make tokens and to read
   the mode. It is a new exported path into one hook's state.
-- `validateAuthHooks`: the "at most one `uiAuth`" rule and the "no
-  `allow` with `uiAuth`" rule.
+- `validateAuthHooks`: the "at most one `uiAuth`" rule, the "no
+  `allow` with `uiAuth`" rule and the "`anonymous` after `uiAuth`" rule.
 - The token route and the `X-Llama-Swap-UI-Auth` header on the session
   check.
 - The session cookie rule and the removal of `Authorization` and `Cookie`
@@ -873,8 +876,12 @@ auth:
 `internal/config`:
 
 - `settings` decode and errors.
-- Two `uiAuth` hooks refused, and `uiAuth` with `allow` refused. Both also
-  across `-config-dir` files.
+- Two `uiAuth` hooks refused, `uiAuth` with `allow` refused, and
+  `anonymous` before `uiAuth` refused, with the index of the first such
+  `anonymous`. Each also across `-config-dir` files. `anonymous` after
+  `uiAuth` loads.
+- `-validate` fails for `anonymous` before `uiAuth` and passes for
+  `anonymous` after it (`TestRunValidate_UIAuthAfterAnonymous`).
 - `uiAuth` with `tailcat.admin: true` refused.
 - Schema cases in `TestConfig_SchemaChecksAuthHooks`.
 
@@ -1029,7 +1036,9 @@ request without a key gets a 401, and the token route returns 404. The one
 exception is the keyless `POST /api/ui/session`: upstream's sign-in check
 refuses a sign-in without a Bearer key with a 403 before the hook chain
 runs. No response carries `X-Llama-Swap-UI-Auth`. A list with `uiAuth` and
-`allow` fails `-validate` with `cannot be used with allow`.
+`allow` fails `-validate` with `cannot be used with allow`. A list with
+`anonymous` before `uiAuth` fails `-validate` with
+`must come after uiAuth`.
 
 ### Manual tests in a browser
 

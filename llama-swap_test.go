@@ -137,6 +137,25 @@ models:
 	assert.Equal(t, "config is valid: 1 model(s), 0 peer(s)\n", buf.String())
 }
 
+func TestRunValidate_UIAuthAfterAnonymous(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	write := func(auth string) {
+		require.NoError(t, os.WriteFile(configPath, []byte("auth:\n"+auth+"models:\n  model1:\n    cmd: server --port ${PORT}\n    proxy: http://localhost:8080\n"), 0644))
+	}
+	uiAuth := "  - use: uiAuth\n    settings: {mode: none}\n"
+	anonymous := "  - use: anonymous\n"
+
+	write(anonymous + uiAuth)
+	var buf strings.Builder
+	assert.Equal(t, 1, runValidate(configPath, "", &buf))
+	assert.Contains(t, buf.String(), "auth[0] (anonymous): must come after uiAuth")
+
+	write(uiAuth + anonymous)
+	buf.Reset()
+	assert.Equal(t, 0, runValidate(configPath, "", &buf))
+	assert.Contains(t, buf.String(), "config is valid")
+}
+
 func TestServeUnixHTTP_SocketLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses Unix filesystem socket semantics")

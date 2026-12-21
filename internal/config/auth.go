@@ -242,7 +242,7 @@ func validateAuthHooks(hooks []AuthHook, tailcat *TailcatConfig) error {
 	if len(hooks) == 0 {
 		return fmt.Errorf("auth: must list at least one hook")
 	}
-	uiAuth := -1
+	uiAuth, anonymousFirst := -1, -1
 	for i, h := range hooks {
 		newSettings, known := authHookSettings[h.Use]
 		if !known {
@@ -268,6 +268,14 @@ func validateAuthHooks(hooks []AuthHook, tailcat *TailcatConfig) error {
 			}
 			uiAuth = i
 		}
+		if h.Use == AuthHookAnonymous && uiAuth < 0 && anonymousFirst < 0 {
+			anonymousFirst = i
+		}
+	}
+	// anonymous allows every keyless request, so before uiAuth it takes the
+	// UI's requests and the realtime token cookie is never read.
+	if uiAuth >= 0 && anonymousFirst >= 0 {
+		return fmt.Errorf("auth[%d] (anonymous): must come after uiAuth; before it, anonymous takes every keyless request, the web UI's too", anonymousFirst)
 	}
 	// allow would let keyless model requests in, which the uiAuth tokens
 	// exist to keep out.
