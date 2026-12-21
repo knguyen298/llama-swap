@@ -27,3 +27,11 @@ func canUseModel(r *http.Request, modelID string) bool {
 func canSkipCaptures(r *http.Request) bool {
 	return auth.Has(r, grant.SkipCapture) || auth.HeaderFlagTrue(r, auth.FlagNoCapture)
 }
+
+// canMintUIToken reports whether r can get a uiAuth token, which only a
+// request from the UI page can. An API key with only operator must not
+// turn into inference.
+func canMintUIToken(r *http.Request) bool {
+	id := auth.FromRequest(r)
+	return id != nil && id.Credential() == auth.CredentialUI
+}

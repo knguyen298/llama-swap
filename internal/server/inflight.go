@@ -21,6 +21,13 @@ import (
 )
 
 const inflightUpdateInterval = 250 * time.Millisecond
+
+// The in-flight metadata entry that marks a request that a uiAuth token
+// opened.
+const (
+	inflightClientKey = "client"
+	inflightUIClient  = "llama-swap UI"
+)
 const inflightOutboxSize = 128
 
 const (
@@ -132,13 +139,12 @@ func (t *inflightTracker) add(r *http.Request, cancel context.CancelFunc, job *s
 		entry.Model = data.ModelID
 		entry.Metadata = copyMetadata(data.Metadata)
 	}
-	// The auth debug log is the only other place with the subject. Show which
-	// UI token opened the request; the name holds no part of the token.
+	// A token request has no subject, so the list names the client.
 	if id := auth.FromRequest(r); id != nil && id.Credential() == auth.CredentialUIToken {
 		if entry.Metadata == nil {
 			entry.Metadata = map[string]string{}
 		}
-		entry.Metadata["auth_subject"] = id.Subject()
+		entry.Metadata[inflightClientKey] = inflightUIClient
 	}
 
 	t.mu.Lock()

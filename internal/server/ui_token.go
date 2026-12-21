@@ -50,8 +50,7 @@ func validUIPrefix(p string) bool {
 func (s *Server) newUITokenHandler(tokens *auth.UITokenTable, mux *http.ServeMux, access map[string]string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		// An API key with only operator must not turn into inference.
-		if id := auth.FromRequest(r); id == nil || id.Credential() != auth.CredentialUI {
+		if !canMintUIToken(r) {
 			swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: only the web UI can make tokens")
 			return
 		}
@@ -88,13 +87,13 @@ func (s *Server) newUITokenHandler(tokens *auth.UITokenTable, mux *http.ServeMux
 			swaputil.SendResponse(w, r, http.StatusInternalServerError, "internal error: "+err.Error())
 			return
 		}
-		s.logs.ProxyLogs.Infof("ui token %s made for %s %s from %s", tok.Name, body.Method, escaped, clientIP(r))
+		s.logs.ProxyLogs.Debugf("ui token made for %s %s", body.Method, escaped)
 
 		ttl := int(auth.UITokenTTL.Seconds())
 		if body.Method == http.MethodGet && escaped == "/v1/realtime" {
 			http.SetCookie(w, &http.Cookie{
 				Name:     auth.UITokenCookie,
-				Value:    tok.Value,
+				Value:    tok,
 				Path:     body.Prefix + "/v1/realtime",
 				MaxAge:   ttl,
 				HttpOnly: true,
@@ -106,7 +105,7 @@ func (s *Server) newUITokenHandler(tokens *auth.UITokenTable, mux *http.ServeMux
 		_ = json.NewEncoder(w).Encode(struct {
 			Token     string `json:"token"`
 			ExpiresIn int    `json:"expiresIn"`
-		}{tok.Value, ttl})
+		}{tok, ttl})
 	}
 }
 

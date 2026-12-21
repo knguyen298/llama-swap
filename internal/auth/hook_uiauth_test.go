@@ -14,15 +14,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// uiAuthChain builds a uiAuth hook followed by an apiKeys hook with "sk-good".
-func uiAuthChain(t *testing.T, settings *config.AuthUIAuthSettings) ([]Hook, *hookUIAuth) {
+// uiAuthChain builds an apiKeys hook with "sk-good" followed by a uiAuth
+// hook. It returns the chain, the uiAuth hook as the chain runs it, and the
+// hook's state.
+func uiAuthChain(t *testing.T, settings *config.AuthUIAuthSettings) ([]Hook, Hook, *hookUIAuth) {
 	t.Helper()
 	hooks, err := NewHooks([]config.AuthHook{
-		{Use: config.AuthHookUIAuth, Settings: settings},
 		{Use: config.AuthHookAPIKeys, Settings: &config.AuthAPIKeysSettings{Keys: []string{"sk-good"}}},
+		{Use: config.AuthHookUIAuth, Settings: settings},
 	}, nil)
 	require.NoError(t, err)
-	return hooks, hooks[0].(namedHook).authorizer.(*hookUIAuth)
+	return hooks, hooks[1], hooks[1].(namedHook).authorizer.(*hookUIAuth)
 }
 
 func noneMode() *config.AuthUIAuthSettings {
@@ -56,20 +58,44 @@ func runChain(t *testing.T, hooks []Hook, r *http.Request) int {
 	return -1
 }
 
-func mustMint(t *testing.T, hooks []Hook, method, path string, access grant.Grant) UIToken {
+func mustMint(t *testing.T, hooks []Hook, method, path string, access grant.Grant) string {
 	t.Helper()
 	tok, err := UITokens(hooks).Mint(method, path, access)
 	require.NoError(t, err)
 	return tok
 }
 
+// pageSpy wraps the hook's anonymous code and records each request that
+// reaches it.
+type pageSpy struct {
+	next authorizer
+	seen []*http.Request
+}
+
+func (s *pageSpy) Auth(r *http.Request, id *Identity) (Decision, error) {
+	s.seen = append(s.seen, r)
+	return s.next.Auth(r, id)
+}
+
+func spyOnPage(h *hookUIAuth) *pageSpy {
+	s := &pageSpy{next: h.uiPage}
+	h.uiPage = s
+	return s
+}
+
 var sameOrigin = map[string]string{"Sec-Fetch-Site": "same-origin"}
 
+const (
+	apiKeysIndex = 0 // the index of apiKeys in uiAuthChain
+	uiIndex      = 1 // the index of uiAuth in uiAuthChain
+)
+
 func TestAuth_UIAuthKeylessSameOrigin(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
-	d, id := runHook(t, hooks[0], uiRequest(http.MethodGet, "/api/version", sameOrigin))
+	_, ui, _ := uiAuthChain(t, noneMode())
+	d, id := runHook(t, ui, uiRequest(http.MethodGet, "/api/version", sameOrigin))
 	assert.Equal(t, Allow, d)
 	assert.Equal(t, CredentialUI, id.Credential())
+	assert.Empty(t, id.Subject())
 	assert.True(t, id.Grants().Has(grant.Operator))
 	assert.False(t, id.Grants().Has(grant.Inference))
 	assert.False(t, id.Grants().Has(grant.Upstream))
@@ -80,7 +106,8 @@ func TestAuth_UIAuthKeylessSameOrigin(t *testing.T) {
 }
 
 func TestAuth_UIAuthKeylessNotSameOrigin(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
+	_, ui, h := uiAuthChain(t, noneMode())
+	spy := spyOnPage(h)
 	for name, headers := range map[string]map[string]string{
 		"cross-site":         {"Sec-Fetch-Site": "cross-site"},
 		"same-site":          {"Sec-Fetch-Site": "same-site"},
@@ -88,9 +115,134 @@ func TestAuth_UIAuthKeylessNotSameOrigin(t *testing.T) {
 		"no browser headers": nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			d, _ := runHook(t, hooks[0], uiRequest(http.MethodGet, "/api/version", headers))
+			d, _ := runHook(t, ui, uiRequest(http.MethodGet, "/api/version", headers))
 			assert.Equal(t, Pass, d)
 		})
+	}
+	assert.Empty(t, spy.seen, "the anonymous code never runs")
+}
+
+// For a request from the UI page without key headers, uiAuth decides as
+// upstream's anonymous hook with the fixed grant list does.
+func TestAuth_UIAuthPageMatchesAnonymous(t *testing.T) {
+	probes := []grant.Grant{
+		grant.Operator, grant.Inference, grant.Upstream, grant.SkipCapture,
+		grant.Model("m1"), grant.Model("local/m1"), grant.Model("peer/m1"),
+		grant.AllowHeaderFlag(FlagNoCapture), grant.AllowHeaderFlag("other"),
+	}
+	cases := []struct {
+		name     string
+		settings *config.AuthUIAuthSettings
+		grants   grant.List
+	}{
+		{"upstreamApps off", noneMode(), grant.List{grant.Operator, grant.AllowHeaderFlag(FlagNoCapture)}},
+		{
+			"upstreamApps on",
+			&config.AuthUIAuthSettings{Mode: config.UIAuthModeNone, UpstreamApps: true, Models: []string{"local/*", "m1"}},
+			grant.List{grant.Operator, grant.AllowHeaderFlag(FlagNoCapture), grant.Upstream, grant.Model("local/*"), grant.Model("m1")},
+		},
+	}
+	requests := map[string]map[string]string{
+		"Sec-Fetch-Site":       sameOrigin,
+		"Origin":               {"Origin": "http://swap.test"},
+		"Referer":              {"Referer": "http://swap.test/ui/"},
+		"Sec-Fetch-Site: none": {"Sec-Fetch-Site": "none"},
+	}
+	for _, c := range cases {
+		anonymous, err := newHookAnonymous(&config.AuthAnonymousSettings{Grants: c.grants}, nil)
+		require.NoError(t, err)
+		_, ui, _ := uiAuthChain(t, c.settings)
+		for name, headers := range requests {
+			t.Run(c.name+"/"+name, func(t *testing.T) {
+				r := uiRequest(http.MethodGet, "/upstream/local/m1/", headers)
+				want := &Identity{}
+				wantDecision, err := anonymous.Auth(r, want)
+				require.NoError(t, err)
+				gotDecision, got := runHook(t, ui, r)
+
+				assert.Equal(t, wantDecision, gotDecision)
+				assert.Equal(t, want.Grants().String(), got.Grants().String())
+				for _, g := range probes {
+					assert.Equal(t, want.Grants().Has(g), got.Grants().Has(g), "%s", g.Name())
+				}
+				assert.Equal(t, CredentialUI, got.Credential())
+			})
+		}
+	}
+}
+
+// A header that holds no readable key does not stop a request from the UI
+// page. The real request keeps the header.
+func TestAuth_UIAuthHeadersWithNoKey(t *testing.T) {
+	cases := map[string]map[string]string{
+		"empty Authorization":     {"Authorization": ""},
+		"Bearer without a value":  {"Authorization": "Bearer"},
+		"Bearer and a space":      {"Authorization": "Bearer "},
+		"another scheme":          {"Authorization": "Negotiate abc"},
+		"Basic without password":  {"Authorization": "Basic dXNlcjo="},
+		"empty X-API-Key":         {"X-API-Key": ""},
+		"empty X-API-Key, Bearer": {"X-API-Key": "", "Authorization": "Bearer"},
+	}
+	for name, headers := range cases {
+		t.Run(name, func(t *testing.T) {
+			hooks, ui, h := uiAuthChain(t, noneMode())
+			spy := spyOnPage(h)
+			r := uiRequest(http.MethodGet, "/api/version", sameOrigin)
+			for k, v := range headers {
+				r.Header[http.CanonicalHeaderKey(k)] = []string{v}
+			}
+			d, id := runHook(t, ui, r)
+			assert.Equal(t, Allow, d)
+			assert.Equal(t, CredentialUI, id.Credential())
+			assert.True(t, id.Grants().Has(grant.Operator))
+			for k, v := range headers {
+				assert.Equal(t, []string{v}, r.Header.Values(k), "the real request keeps %s", k)
+			}
+			require.Len(t, spy.seen, 1)
+			assert.Empty(t, spy.seen[0].Header.Values("Authorization"))
+			assert.Empty(t, spy.seen[0].Header.Values("X-Api-Key"))
+			assert.Equal(t, "same-origin", spy.seen[0].Header.Get("Sec-Fetch-Site"))
+			assert.Equal(t, uiIndex, runChain(t, hooks, r))
+		})
+	}
+}
+
+// Every readable key that is not an open token gets Deny, from the UI page
+// too, and never reaches the anonymous code.
+func TestAuth_UIAuthReadableKeysDeny(t *testing.T) {
+	basic := func(user, password string) string {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.SetBasicAuth(user, password)
+		return r.Header.Get("Authorization")
+	}
+	cases := []struct {
+		name    string
+		headers map[string]string
+		allowed int
+	}{
+		{"good bearer key", map[string]string{"Authorization": "Bearer sk-good"}, apiKeysIndex},
+		{"good x-api-key", map[string]string{"X-API-Key": "sk-good"}, apiKeysIndex},
+		{"good basic password", map[string]string{"Authorization": basic("u", "sk-good")}, apiKeysIndex},
+		{"unknown bearer value", map[string]string{"Authorization": "Bearer sk-wrong"}, -1},
+		{"unknown x-api-key", map[string]string{"X-API-Key": "sk-wrong"}, -1},
+		{"unknown basic password", map[string]string{"Authorization": basic("u", "sk-wrong")}, -1},
+		{"unknown x-api-key beside a scheme with no key", map[string]string{"X-API-Key": "sk-wrong", "Authorization": "Negotiate abc"}, -1},
+		{"unknown bearer value beside a good x-api-key", map[string]string{"Authorization": "Bearer sk-wrong", "X-API-Key": "sk-good"}, -1},
+	}
+	for _, c := range cases {
+		for _, origin := range []string{"same-origin", "cross-site"} {
+			t.Run(c.name+"/"+origin, func(t *testing.T) {
+				hooks, ui, h := uiAuthChain(t, noneMode())
+				spy := spyOnPage(h)
+				r := uiRequest(http.MethodGet, "/api/version", c.headers)
+				r.Header.Set("Sec-Fetch-Site", origin)
+				d, id := runHook(t, ui, r)
+				assert.Equal(t, Deny, d)
+				assert.Equal(t, CredentialNone, id.Credential())
+				assert.Empty(t, spy.seen, "a key never reaches the anonymous code")
+				assert.Equal(t, c.allowed, runChain(t, hooks, r), "the key hooks decide")
+			})
+		}
 	}
 }
 
@@ -98,8 +250,8 @@ func TestAuth_UIAuthUpstreamApps(t *testing.T) {
 	settings := noneMode()
 	settings.UpstreamApps = true
 	settings.Models = []string{"local/*"}
-	hooks, _ := uiAuthChain(t, settings)
-	d, id := runHook(t, hooks[0], uiRequest(http.MethodGet, "/upstream/local/m1/", sameOrigin))
+	_, ui, _ := uiAuthChain(t, settings)
+	d, id := runHook(t, ui, uiRequest(http.MethodGet, "/upstream/local/m1/", sameOrigin))
 	assert.Equal(t, Allow, d)
 	assert.True(t, id.Grants().Has(grant.Operator))
 	assert.True(t, id.Grants().Has(grant.Upstream))
@@ -111,16 +263,15 @@ func TestAuth_UIAuthUpstreamApps(t *testing.T) {
 func TestAuth_UIAuthTokenOnce(t *testing.T) {
 	settings := noneMode()
 	settings.Models = []string{"m1"}
-	hooks, _ := uiAuthChain(t, settings)
+	hooks, ui, _ := uiAuthChain(t, settings)
 	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
-	assert.Regexp(t, `^ui-token-[0-9a-f]{16}$`, tok.Name)
-	assert.NotContains(t, tok.Name, tok.Value)
+	assert.Regexp(t, `^[A-Za-z0-9_-]{43}$`, tok, "32 bytes, base64url without padding")
 
-	bearer := map[string]string{"Authorization": "Bearer " + tok.Value}
-	d, id := runHook(t, hooks[0], uiRequest(http.MethodPost, "/v1/chat/completions", bearer))
+	bearer := map[string]string{"Authorization": "Bearer " + tok}
+	d, id := runHook(t, ui, uiRequest(http.MethodPost, "/v1/chat/completions", bearer))
 	require.Equal(t, Allow, d)
 	assert.Equal(t, CredentialUIToken, id.Credential())
-	assert.Equal(t, tok.Name, id.Subject())
+	assert.Empty(t, id.Subject(), "a token request has no subject")
 	assert.True(t, id.Grants().Has(grant.Inference))
 	assert.True(t, id.Grants().Has(grant.Model("m1")))
 	assert.False(t, id.Grants().Has(grant.Model("m2")))
@@ -130,15 +281,15 @@ func TestAuth_UIAuthTokenOnce(t *testing.T) {
 	assert.False(t, id.Grants().Has(grant.AllowHeaderFlag("other")))
 	assert.False(t, id.Grants().Has(grant.SkipCapture))
 
-	d, _ = runHook(t, hooks[0], uiRequest(http.MethodPost, "/v1/chat/completions", bearer))
+	d, _ = runHook(t, ui, uiRequest(http.MethodPost, "/v1/chat/completions", bearer))
 	assert.Equal(t, Deny, d, "second use")
 	assert.Equal(t, -1, runChain(t, hooks, uiRequest(http.MethodPost, "/v1/chat/completions", bearer)))
 }
 
 func TestAuth_UIAuthTokenUpstream(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
+	hooks, ui, _ := uiAuthChain(t, noneMode())
 	tok := mustMint(t, hooks, http.MethodGet, "/upstream/m%201/", grant.Upstream)
-	d, id := runHook(t, hooks[0], uiRequest(http.MethodGet, "/upstream/m%201/", map[string]string{"Authorization": "Bearer " + tok.Value}))
+	d, id := runHook(t, ui, uiRequest(http.MethodGet, "/upstream/m%201/", map[string]string{"Authorization": "Bearer " + tok}))
 	require.Equal(t, Allow, d)
 	assert.True(t, id.Grants().Has(grant.Upstream))
 	assert.True(t, id.Grants().Has(grant.Model("m 1")))
@@ -158,14 +309,14 @@ func TestAuth_UIAuthTokenRefused(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			hooks, h := uiAuthChain(t, noneMode())
+			hooks, ui, h := uiAuthChain(t, noneMode())
 			now := time.Now()
 			h.now = func() time.Time { return now }
 			tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
 			now = now.Add(c.age)
 
-			r := uiRequest(c.method, c.path, map[string]string{"Authorization": "Bearer " + tok.Value})
-			d, id := runHook(t, hooks[0], r)
+			r := uiRequest(c.method, c.path, map[string]string{"Authorization": "Bearer " + tok})
+			d, id := runHook(t, ui, r)
 			assert.Equal(t, Deny, d)
 			assert.Equal(t, CredentialNone, id.Credential())
 			assert.Empty(t, h.tokens, "a refused token is gone")
@@ -174,45 +325,45 @@ func TestAuth_UIAuthTokenRefused(t *testing.T) {
 	}
 }
 
-func TestAuth_UIAuthTwoKeysPass(t *testing.T) {
-	hooks, h := uiAuthChain(t, noneMode())
+// A request that presents an open token spends it, also when the token
+// check then refuses the request.
+func TestAuth_UIAuthAnyUseSpendsTheToken(t *testing.T) {
+	hooks, ui, _ := uiAuthChain(t, noneMode())
 	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
-	r := uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{
-		"Authorization": "Bearer " + tok.Value,
-		"X-API-Key":     "sk-good",
-	})
-	d, _ := runHook(t, hooks[0], r)
-	assert.Equal(t, Pass, d)
-	assert.Len(t, h.tokens, 1, "the token stays open")
+	bearer := map[string]string{"Authorization": "Bearer " + tok}
+
+	d, _ := runHook(t, ui, uiRequest(http.MethodPost, "/v1/completions", bearer))
+	assert.Equal(t, Deny, d, "wrong path")
+	d, _ = runHook(t, ui, uiRequest(http.MethodPost, "/v1/chat/completions", bearer))
+	assert.Equal(t, Deny, d, "then the right path")
 }
 
-func TestAuth_UIAuthOtherKeys(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
-	cases := []struct {
-		name    string
-		headers map[string]string
-		allowed int
-	}{
-		{"good bearer key", map[string]string{"Authorization": "Bearer sk-good"}, 1},
-		{"good x-api-key", map[string]string{"X-API-Key": "sk-good"}, 1},
-		{"unknown bearer value", map[string]string{"Authorization": "Bearer sk-wrong"}, -1},
-		{"unknown bearer value, same-origin", map[string]string{"Authorization": "Bearer sk-wrong", "Sec-Fetch-Site": "same-origin"}, -1},
-		{"unknown x-api-key", map[string]string{"X-API-Key": "sk-wrong"}, -1},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r := uiRequest(http.MethodGet, "/v1/models", c.headers)
-			d, _ := runHook(t, hooks[0], r)
-			assert.Equal(t, Deny, d)
-			assert.Equal(t, c.allowed, runChain(t, hooks, r), "the next hook still runs")
+// With an open token in Authorization: Bearer, the token decides. An
+// X-API-Key beside it is ignored.
+func TestAuth_UIAuthTokenWithXAPIKey(t *testing.T) {
+	for _, key := range []string{"sk-good", "sk-wrong"} {
+		t.Run(key, func(t *testing.T) {
+			hooks, ui, h := uiAuthChain(t, noneMode())
+			spy := spyOnPage(h)
+			tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
+			r := uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{
+				"Authorization": "Bearer " + tok,
+				"X-API-Key":     key,
+			})
+			d, id := runHook(t, ui, r)
+			assert.Equal(t, Allow, d)
+			assert.Equal(t, CredentialUIToken, id.Credential())
+			assert.True(t, id.Grants().Has(grant.Inference))
+			assert.Empty(t, h.tokens)
+			assert.Empty(t, spy.seen)
 		})
 	}
 }
 
 func TestAuth_UIAuthMalformedAuthorizationHoldsNoKey(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
+	_, ui, _ := uiAuthChain(t, noneMode())
 	headers := map[string]string{"Authorization": "Bearer", "Sec-Fetch-Site": "same-origin"}
-	d, id := runHook(t, hooks[0], uiRequest(http.MethodGet, "/api/version", headers))
+	d, id := runHook(t, ui, uiRequest(http.MethodGet, "/api/version", headers))
 	assert.Equal(t, Allow, d)
 	assert.Equal(t, CredentialUI, id.Credential())
 }
@@ -225,63 +376,71 @@ func TestAuth_UIAuthTokenCookie(t *testing.T) {
 	}
 
 	t.Run("same-origin", func(t *testing.T) {
-		hooks, _ := uiAuthChain(t, noneMode())
+		hooks, ui, _ := uiAuthChain(t, noneMode())
 		tok := mustMint(t, hooks, http.MethodGet, "/v1/realtime", grant.Inference)
-		d, id := runHook(t, hooks[0], realtime(tok.Value, map[string]string{"Origin": "http://swap.test"}))
+		d, id := runHook(t, ui, realtime(tok, map[string]string{"Origin": "http://swap.test"}))
 		assert.Equal(t, Allow, d)
 		assert.Equal(t, CredentialUIToken, id.Credential())
 		assert.True(t, id.Grants().Has(grant.Inference))
 
-		d, id = runHook(t, hooks[0], realtime(tok.Value, map[string]string{"Origin": "http://swap.test"}))
+		d, id = runHook(t, ui, realtime(tok, map[string]string{"Origin": "http://swap.test"}))
 		assert.Equal(t, Allow, d, "a spent cookie is ignored")
 		assert.Equal(t, CredentialUI, id.Credential())
 		assert.False(t, id.Grants().Has(grant.Inference))
 	})
 
-	t.Run("cross-origin", func(t *testing.T) {
-		hooks, h := uiAuthChain(t, noneMode())
+	t.Run("cross-site spends the token", func(t *testing.T) {
+		hooks, ui, h := uiAuthChain(t, noneMode())
+		spy := spyOnPage(h)
 		tok := mustMint(t, hooks, http.MethodGet, "/v1/realtime", grant.Inference)
-		d, _ := runHook(t, hooks[0], realtime(tok.Value, map[string]string{"Origin": "http://evil.test"}))
+		r := realtime(tok, map[string]string{"Origin": "http://evil.test"})
+		d, _ := runHook(t, ui, r)
 		assert.Equal(t, Deny, d)
 		assert.Empty(t, h.tokens)
+		assert.Empty(t, spy.seen)
+		assert.Equal(t, -1, runChain(t, hooks, r))
+
+		d, id := runHook(t, ui, realtime(tok, map[string]string{"Origin": "http://swap.test"}))
+		assert.Equal(t, Allow, d)
+		assert.Equal(t, CredentialUI, id.Credential(), "the token is gone")
 	})
 
 	t.Run("an open token after a planted cookie", func(t *testing.T) {
-		hooks, _ := uiAuthChain(t, noneMode())
+		hooks, ui, _ := uiAuthChain(t, noneMode())
 		tok := mustMint(t, hooks, http.MethodGet, "/v1/realtime", grant.Inference)
 		r := realtime("planted", sameOrigin)
-		r.AddCookie(&http.Cookie{Name: UITokenCookie, Value: tok.Value})
-		d, id := runHook(t, hooks[0], r)
+		r.AddCookie(&http.Cookie{Name: UITokenCookie, Value: tok})
+		d, id := runHook(t, ui, r)
 		assert.Equal(t, Allow, d)
 		assert.Equal(t, CredentialUIToken, id.Credential())
 	})
 
 	t.Run("a cookie without an open token is ignored", func(t *testing.T) {
-		hooks, _ := uiAuthChain(t, noneMode())
-		d, id := runHook(t, hooks[0], realtime("stale", sameOrigin))
+		hooks, ui, _ := uiAuthChain(t, noneMode())
+		d, id := runHook(t, ui, realtime("stale", sameOrigin))
 		assert.Equal(t, Allow, d)
 		assert.Equal(t, CredentialUI, id.Credential())
 
 		tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
-		r := uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok.Value})
+		r := uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok})
 		r.AddCookie(&http.Cookie{Name: UITokenCookie, Value: "stale"})
-		d, id = runHook(t, hooks[0], r)
+		d, id = runHook(t, ui, r)
 		assert.Equal(t, Allow, d)
 		assert.Equal(t, CredentialUIToken, id.Credential())
 	})
 
 	t.Run("the cookie is ignored next to a token in Authorization", func(t *testing.T) {
-		hooks, h := uiAuthChain(t, noneMode())
+		hooks, ui, h := uiAuthChain(t, noneMode())
 		cookieTok := mustMint(t, hooks, http.MethodGet, "/v1/realtime", grant.Inference)
 		headerTok := mustMint(t, hooks, http.MethodGet, "/v1/realtime", grant.Inference)
-		d, _ := runHook(t, hooks[0], realtime(cookieTok.Value, map[string]string{"Authorization": "Bearer " + headerTok.Value}))
+		d, _ := runHook(t, ui, realtime(cookieTok, map[string]string{"Authorization": "Bearer " + headerTok}))
 		assert.Equal(t, Allow, d)
 		assert.Len(t, h.tokens, 1, "the cookie token stays open")
 	})
 }
 
 func TestAuth_UIAuthTokenConcurrentUse(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
+	hooks, ui, _ := uiAuthChain(t, noneMode())
 	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
 	var allowed atomic.Int32
 	var wg sync.WaitGroup
@@ -292,7 +451,7 @@ func TestAuth_UIAuthTokenConcurrentUse(t *testing.T) {
 			defer wg.Done()
 			<-start
 			id := &Identity{}
-			d, _ := hooks[0].Auth(uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok.Value}), id)
+			d, _ := ui.Auth(uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok}), id)
 			if d == Allow {
 				allowed.Add(1)
 			}
@@ -303,8 +462,30 @@ func TestAuth_UIAuthTokenConcurrentUse(t *testing.T) {
 	assert.Equal(t, int32(1), allowed.Load())
 }
 
+// take compares against every open token. It finds any one of them, takes
+// only that one, and refuses a spent or unknown value.
+func TestAuth_UIAuthTokenLookup(t *testing.T) {
+	hooks, _, h := uiAuthChain(t, noneMode())
+	var tokens []string
+	for range uiTokenLimit {
+		tokens = append(tokens, mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference))
+	}
+	for _, i := range []int{0, 100, uiTokenLimit - 1} {
+		_, ok := h.take(tokens[i])
+		assert.True(t, ok, "token %d", i)
+		_, ok = h.take(tokens[i])
+		assert.False(t, ok, "token %d is spent", i)
+	}
+	assert.Len(t, h.tokens, uiTokenLimit-3)
+	_, ok := h.take("unknown")
+	assert.False(t, ok)
+	_, ok = h.take(tokens[1][:len(tokens[1])-1])
+	assert.False(t, ok, "part of a token")
+	assert.Len(t, h.tokens, uiTokenLimit-3)
+}
+
 func TestAuth_UIAuthTableLimitAndExpiry(t *testing.T) {
-	hooks, h := uiAuthChain(t, noneMode())
+	hooks, ui, h := uiAuthChain(t, noneMode())
 	now := time.Now()
 	h.now = func() time.Time { return now }
 	for range uiTokenLimit {
@@ -314,7 +495,7 @@ func TestAuth_UIAuthTableLimitAndExpiry(t *testing.T) {
 	assert.ErrorIs(t, err, ErrUITokensFull)
 
 	now = now.Add(UITokenTTL)
-	runHook(t, hooks[0], uiRequest(http.MethodGet, "/v1/models", map[string]string{"Authorization": "Bearer sk-good"}))
+	runHook(t, ui, uiRequest(http.MethodGet, "/v1/models", map[string]string{"Authorization": "Bearer sk-other"}))
 	assert.Empty(t, h.tokens, "a lookup removes expired tokens")
 
 	for range uiTokenLimit {
@@ -325,21 +506,10 @@ func TestAuth_UIAuthTableLimitAndExpiry(t *testing.T) {
 	assert.Len(t, h.tokens, 1, "a mint removes expired tokens")
 }
 
-func TestAuth_UIAuthTokenNames(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
-	seen := map[string]bool{}
-	for range 64 {
-		tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
-		assert.Regexp(t, `^ui-token-[0-9a-f]{16}$`, tok.Name)
-		assert.False(t, seen[tok.Name], "names do not repeat")
-		seen[tok.Name] = true
-	}
-}
-
 // The token can expire after take finds it and before allowToken checks it.
 // take prunes with the same clock, so only allowToken's own check catches it.
 func TestAuth_UIAuthTokenExpiresAfterTake(t *testing.T) {
-	hooks, h := uiAuthChain(t, noneMode())
+	hooks, ui, h := uiAuthChain(t, noneMode())
 	start := time.Now()
 	h.now = func() time.Time { return start }
 	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
@@ -352,7 +522,7 @@ func TestAuth_UIAuthTokenExpiresAfterTake(t *testing.T) {
 		}
 		return start.Add(UITokenTTL)
 	}
-	d, id := runHook(t, hooks[0], uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok.Value}))
+	d, id := runHook(t, ui, uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok}))
 	assert.Equal(t, 2, calls, "take and allowToken each read the clock once")
 	assert.Equal(t, Deny, d)
 	assert.Equal(t, CredentialNone, id.Credential())
@@ -360,18 +530,50 @@ func TestAuth_UIAuthTokenExpiresAfterTake(t *testing.T) {
 }
 
 func TestAuth_UIAuthTokenAsBasicPassword(t *testing.T) {
-	hooks, h := uiAuthChain(t, noneMode())
+	hooks, ui, h := uiAuthChain(t, noneMode())
 	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
 	r := uiRequest(http.MethodPost, "/v1/chat/completions", sameOrigin)
-	r.SetBasicAuth("llama-swap", tok.Value)
-	d, _ := runHook(t, hooks[0], r)
+	r.SetBasicAuth("llama-swap", tok)
+	d, _ := runHook(t, ui, r)
 	assert.Equal(t, Deny, d)
 	assert.Equal(t, -1, runChain(t, hooks, r))
 	assert.Len(t, h.tokens, 1, "a Basic password is not looked up as a token")
 }
 
+// keyName(*) means "a request that used a key". A token request has no
+// subject, so such a rule gives it nothing.
+func TestAuth_UIAuthKeyNameRuleSkipsTokens(t *testing.T) {
+	grantHooks := mustGrantHooks(t, `
+grants:
+  - use: keyName
+    settings: {names: ["*"]}
+    grants: [{model: secret}]
+`)
+	hooks, ui, _ := uiAuthChain(t, noneMode())
+	tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
+	r := uiRequest(http.MethodPost, "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok})
+	d, id := runHook(t, ui, r)
+	require.Equal(t, Allow, d)
+	bag, err := grantHooks[0].Grants(r, id)
+	require.NoError(t, err)
+	assert.False(t, bag != nil && bag.Has(grant.Model("secret")), "no grants for a token")
+
+	d, id = runHook(t, ui, uiRequest(http.MethodGet, "/api/version", sameOrigin))
+	require.Equal(t, Allow, d)
+	bag, err = grantHooks[0].Grants(r, id)
+	require.NoError(t, err)
+	assert.False(t, bag != nil && bag.Has(grant.Model("secret")), "no grants for a request from the UI page")
+
+	keyed := &Identity{}
+	keyed.SetSubject("ci")
+	bag, err = grantHooks[0].Grants(r, keyed)
+	require.NoError(t, err)
+	require.NotNil(t, bag)
+	assert.True(t, bag.Has(grant.Model("secret")), "the rule matches a request with a key name")
+}
+
 func TestAuth_UIAuthMintRefusesOtherGrants(t *testing.T) {
-	hooks, _ := uiAuthChain(t, noneMode())
+	hooks, _, _ := uiAuthChain(t, noneMode())
 	for _, g := range []grant.Grant{grant.Operator, grant.SkipCapture} {
 		_, err := UITokens(hooks).Mint(http.MethodGet, "/api/version", g)
 		assert.Error(t, err)
@@ -384,7 +586,7 @@ func TestAuth_UIAuthTokensLookup(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, UITokens(hooks))
 
-	hooks, _ = uiAuthChain(t, noneMode())
+	hooks, _, _ = uiAuthChain(t, noneMode())
 	require.NotNil(t, UITokens(hooks))
 	assert.Equal(t, "none", UITokens(hooks).Mode())
 }
@@ -398,8 +600,8 @@ func TestAuth_UIAuthSettingsErrors(t *testing.T) {
 		{"no mode", config.AuthUIAuthSettings{}, "settings.mode: required"},
 		{"unknown mode", config.AuthUIAuthSettings{Mode: "headers"}, `settings.mode: unknown mode "headers"`},
 		{"empty models", config.AuthUIAuthSettings{Mode: "none", Models: []string{}}, "settings.models: list at least one pattern"},
-		{"empty pattern", config.AuthUIAuthSettings{Mode: "none", Models: []string{"m1", ""}}, "settings.models[1]: model pattern cannot be empty"},
-		{"blank pattern", config.AuthUIAuthSettings{Mode: "none", Models: []string{" "}}, "settings.models[0]: model pattern cannot be empty"},
+		{"empty pattern", config.AuthUIAuthSettings{Mode: "none", Models: []string{"m1", ""}}, `settings.models[1]: grant "model": model pattern cannot be empty`},
+		{"blank pattern", config.AuthUIAuthSettings{Mode: "none", Models: []string{" "}}, `settings.models[0]: grant "model": model pattern cannot be empty`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

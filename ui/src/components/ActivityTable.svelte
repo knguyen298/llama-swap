@@ -210,7 +210,8 @@
       { id: "identity", label: "Address", defaultVisible: true },
       { id: "user_agent", label: "User Agent", defaultVisible: true },
       { id: "session_id", label: "Session ID", defaultVisible: true },
-      { id: "bytes_received", label: "Bytes Received", defaultVisible: true }
+      { id: "bytes_received", label: "Bytes Received", defaultVisible: true },
+      { id: "meta", label: "Meta", defaultVisible: true }
     );
     return cols;
   }
@@ -947,6 +948,8 @@
                     <MiddleEllipsis value={session} tailLength={8} className="max-w-[14rem] font-mono text-xs" />
                   {:else if columnId === "bytes_received"}
                     <span class="font-mono text-xs tabular-nums">{formatBytes(request.resp_bytes)}</span>
+                  {:else if columnId === "meta"}
+                    <MetaCell metadata={request.metadata} />
                   {/if}
                 </Table.Cell>
               {/each}

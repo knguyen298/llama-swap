@@ -35,7 +35,7 @@ func TestServer_UITokenAsBasicPassword(t *testing.T) {
 }
 
 func TestServer_UIAuthUpstreamApps(t *testing.T) {
-	yaml := strings.Replace(uiAuthTestConfig, "      mode: none\n", "      mode: none\n      upstreamApps: true\n      models: [m1]\n", 1)
+	yaml := withConfig(t, "      mode: none\n", "      mode: none\n      upstreamApps: true\n      models: [m1]\n")
 	s, local, _ := uiAuthServer(t, yaml)
 	local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
 		assert.Empty(t, r.Header.Values("Cookie"))
@@ -63,7 +63,7 @@ func TestServer_UIAuthUpstreamApps(t *testing.T) {
 }
 
 func TestServer_UITokenModelsLimit(t *testing.T) {
-	yaml := strings.Replace(uiAuthTestConfig, "      mode: none\n", "      mode: none\n      models: [m1]\n", 1)
+	yaml := withConfig(t, "      mode: none\n", "      mode: none\n      models: [m1]\n")
 	s, _, _ := uiAuthServer(t, yaml)
 
 	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
@@ -122,7 +122,7 @@ func TestServer_UITokenThroughPeer(t *testing.T) {
 			if passthrough {
 				peerConfig += "\n    enablePassthroughAuth: true"
 			}
-			yaml := strings.Replace(uiAuthTestConfig, "proxy: http://gpu.example", peerConfig, 1)
+			yaml := withConfig(t, "proxy: http://gpu.example", peerConfig)
 			cfg, err := config.LoadConfigFromReader(strings.NewReader(yaml))
 			require.NoError(t, err)
 			require.Equal(t, passthrough, cfg.Peers["gpu"].EnablePassthroughAuth)
@@ -234,7 +234,7 @@ func TestServer_UITokenRealtimeWebSocket(t *testing.T) {
 // loadModel keeps "/" in a model ID as a path separator, so a Load token for
 // such a model must open /upstream/<part>/<part>/.
 func TestServer_UITokenLoadModelWithSlash(t *testing.T) {
-	yaml := strings.Replace(uiAuthTestConfig, "  m1:\n", "  org/m2:\n    proxy: http://localhost:3\n  m1:\n", 1)
+	yaml := withConfig(t, "  m1:\n", "  org/m2:\n    proxy: http://localhost:3\n  m1:\n")
 	cfg, err := config.LoadConfigFromReader(strings.NewReader(yaml))
 	require.NoError(t, err)
 	local := newStubRouter([]string{"m1", "my model", "org/m2"}, "local")
@@ -288,7 +288,7 @@ func TestServer_UIAuthIncognito(t *testing.T) {
 	})
 
 	t.Run("keyless UI request", func(t *testing.T) {
-		yaml := strings.Replace(uiAuthTestConfig, "      mode: none\n", "      mode: none\n      upstreamApps: true\n", 1)
+		yaml := withConfig(t, "      mode: none\n", "      mode: none\n      upstreamApps: true\n")
 		got := serve(t, yaml, func(*Server) uiReq {
 			return uiReq{method: http.MethodGet, path: "/upstream/m1/", headers: sameOrigin()}
 		})
@@ -296,11 +296,47 @@ func TestServer_UIAuthIncognito(t *testing.T) {
 	})
 
 	t.Run("without the hook", func(t *testing.T) {
-		yaml := strings.Replace(uiAuthTestConfig, "  - use: uiAuth\n    settings:\n      mode: none\n",
-			"  - use: anonymous\n    settings:\n      grants: [inference, {model: \"**\"}]\n", 1)
+		yaml := withConfig(t, "  - use: uiAuth\n    settings:\n      mode: none\n",
+			"  - use: anonymous\n    settings:\n      grants: [inference, {model: \"**\"}]\n")
 		got := serve(t, yaml, func(*Server) uiReq {
 			return uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: sameOrigin()}
 		})
 		assert.Equal(t, seen{"", false}, got)
 	})
+}
+
+// A request that presents a token spends it, so the right path after a
+// wrong one gets a 401 too.
+func TestServer_UITokenAnyUseSpends(t *testing.T) {
+	s, _, _ := uiAuthServer(t, uiAuthTestConfig)
+	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
+	w := uiReq{method: http.MethodPost, path: "/v1/completions", body: chatBody, headers: bearer(token)}.serve(s)
+	assert.Equal(t, http.StatusUnauthorized, w.Code, "wrong path")
+	w = uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer(token)}.serve(s)
+	assert.Equal(t, http.StatusUnauthorized, w.Code, "then the right path")
+}
+
+// With a token in Authorization, the token decides, and an X-API-Key
+// beside it changes nothing.
+func TestServer_UITokenWithXAPIKey(t *testing.T) {
+	s, _, _ := uiAuthServer(t, uiAuthTestConfig)
+	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
+	headers := bearer(token)
+	headers["X-API-Key"] = "sk-x"
+	w := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: headers}.serve(s)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+func TestServer_CanMintUIToken(t *testing.T) {
+	withCredential := func(c auth.Credential) *http.Request {
+		id := &auth.Identity{}
+		id.SetCredential(c)
+		r := httptest.NewRequest(http.MethodPost, uiTokenPath, nil)
+		return r.WithContext(auth.NewContext(r.Context(), id))
+	}
+	assert.True(t, canMintUIToken(withCredential(auth.CredentialUI)))
+	for _, c := range []auth.Credential{auth.CredentialNone, auth.CredentialBasic, auth.CredentialBearer, auth.CredentialHeader, auth.CredentialUIToken} {
+		assert.False(t, canMintUIToken(withCredential(c)), c.String())
+	}
+	assert.False(t, canMintUIToken(httptest.NewRequest(http.MethodPost, uiTokenPath, nil)), "no identity")
 }
