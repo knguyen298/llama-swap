@@ -357,7 +357,8 @@ A request can change how llama-swap handles it with a
 `x-llama-swap-<flag>` header, but only with the `allowHeaderFlag` grant for
 that flag. Without the grant, the header is removed before the request is
 forwarded to a model or peer. `allowHeaderFlag: "*"`
-allows every flag. `apiKeys` and `allow` give it.
+allows every flag. `apiKeys` and `allow` give it. The `uiAuth` hook gives
+only `no-capture`, to the web UI.
 
 | Header | Effect |
 |---|---|
@@ -446,6 +447,8 @@ What changes with the hook:
   `X-Forwarded-Access-Token`, still reach local model servers, as they do
   without the hook. Remove them in the proxy if a model server should not
   see them.
+- **Settings > Privacy > Incognito** works. The web UI's requests and
+  tokens get `allowHeaderFlag: no-capture`, and no other header flag.
 - `upstreamApps: true` opens `/upstream/<model>/`, `/comfyui/` and
   `/audiocpp/` to the web UI. These pages then get model access without a
   token. Upstream apps that need their own cookies do not work.
@@ -516,9 +519,6 @@ http:
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
   `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
   `allow` fail with `cannot be used with allow`.
-- **Incognito in Settings has no effect.** A UI token has no
-  `allowHeaderFlag` grant, so llama-swap removes the
-  `x-llama-swap-no-capture` header from the Playground's requests.
 - **A keyless request gets more than `operator`.** Grant hooks also add
   grants to the web UI's requests and tokens. A request with fake browser
   headers counts as a web UI request, so it gets them too. A

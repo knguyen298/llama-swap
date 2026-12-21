@@ -257,9 +257,14 @@ The grants of an allowed request:
 
 | Case | Credential | Grants |
 |---|---|---|
-| Keyless, same-origin | `CredentialUI` | `operator`. With `upstreamApps: true`, also `upstream` and `models` |
-| Token for an inference route | `CredentialUIToken` | `inference` and `models` |
-| Token for `GET /upstream/<model>/` | `CredentialUIToken` | `upstream` and `models` |
+| Keyless, same-origin | `CredentialUI` | `operator` and `allowHeaderFlag: no-capture`. With `upstreamApps: true`, also `upstream` and `models` |
+| Token for an inference route | `CredentialUIToken` | `inference`, `models` and `allowHeaderFlag: no-capture` |
+| Token for `GET /upstream/<model>/` | `CredentialUIToken` | `upstream`, `models` and `allowHeaderFlag: no-capture` |
+
+The `allowHeaderFlag: no-capture` grant lets Incognito in the UI's
+Settings work. With Incognito on, the UI sends `X-Llama-Swap-No-Capture` on
+each model request, and the server then stores no capture of the request.
+The hook gives no other header flag.
 
 Grants then sort the routes, so the hook holds no list of routes. A keyless
 request to `/v1/chat/completions` gets a 403, because `operator` does not
@@ -464,9 +469,6 @@ settle yet. The text gives the current behavior.
   grants of each matching grant hook, as an `anonymous` request does. A
   `keyName(*)` condition matches a token, because its subject is
   `ui-token-...`. Behind a proxy, `sourceIP` sees the proxy's address.
-- Incognito: a token holds no `allowHeaderFlag` grant. The middleware
-  removes `X-Llama-Swap-No-Capture` from a token request, so Incognito has
-  no effect in `none` mode.
 - The model log view: it calls `apiFetch` in a retry loop. In `none` mode,
   each thrown retry starts a session check. The event streams start one
   check per failure burst.
@@ -766,6 +768,7 @@ The `mode` setting leaves room for other ways to know the user:
 | Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` goes with every request. |
 | Random token names | A counter shows how many tokens the server made. |
 | No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens exist to keep closed. |
+| UI requests and tokens get `allowHeaderFlag: no-capture` | Without the grant, the middleware removes the Incognito header, and Incognito has no effect. The flag only keeps a request out of the capture store. It gives no access. The hook gives no other flag, because the UI sends no other flag. |
 
 ## Fit with the maintainer's standard
 
@@ -842,7 +845,10 @@ auth:
 
 `internal/auth`, `TestAuth_UIAuth...`:
 
-- A keyless same-origin request is allowed with `operator` only.
+- A keyless same-origin request is allowed with `operator` and
+  `allowHeaderFlag: no-capture` only. A token gets
+  `allowHeaderFlag: no-capture` too. Neither gets another header flag or
+  `skipCapture`.
 - A keyless cross-site request returns Pass. A keyless request with no
   browser headers returns Pass.
 - A token is allowed once. A second use, an expired token, a token with the
@@ -910,6 +916,10 @@ auth:
 - A keyless same-origin request to a model route on a Tailcat listener
   without `admin` gets a 403. (The `tailcat.admin` refusal is tested in
   `internal/config`.)
+- A token request and a keyless same-origin request to
+  `/upstream/<model>/` keep `X-Llama-Swap-No-Capture` at the model server,
+  and `canSkipCaptures` is true. Without the hook, an `anonymous` request
+  with the same headers loses the header.
 - The in-flight entry of a token request has `auth_subject`. The entry of a
   key request has none.
 - `TestServer_RouteAccess` runs without the hook, where

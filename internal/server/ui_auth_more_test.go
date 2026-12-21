@@ -254,3 +254,53 @@ func TestServer_UITokenLoadModelWithSlash(t *testing.T) {
 	w = requestToken(s, http.MethodGet, "/upstream/org/m2/v1/")
 	assert.Equal(t, http.StatusForbidden, w.Code, "a deeper path of a model with a slash")
 }
+
+func TestServer_UIAuthIncognito(t *testing.T) {
+	type seen struct {
+		header      string
+		skipCapture bool
+	}
+	serve := func(t *testing.T, yaml string, req func(s *Server) uiReq) seen {
+		t.Helper()
+		s, local, _ := uiAuthServer(t, yaml)
+		var got *seen
+		local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
+			got = &seen{r.Header.Get("X-Llama-Swap-No-Capture"), canSkipCaptures(r)}
+			w.WriteHeader(http.StatusOK)
+		}
+		q := req(s)
+		q.headers["X-Llama-Swap-No-Capture"] = "true"
+		w := q.serve(s)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NotNil(t, got)
+		return *got
+	}
+	sameOrigin := func() map[string]string {
+		return map[string]string{"Sec-Fetch-Site": "same-origin", "Referer": "http://swap.test/ui/"}
+	}
+
+	t.Run("token request", func(t *testing.T) {
+		got := serve(t, uiAuthTestConfig, func(s *Server) uiReq {
+			token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
+			return uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer(token)}
+		})
+		assert.Equal(t, seen{"true", true}, got)
+	})
+
+	t.Run("keyless UI request", func(t *testing.T) {
+		yaml := strings.Replace(uiAuthTestConfig, "      mode: none\n", "      mode: none\n      upstreamApps: true\n", 1)
+		got := serve(t, yaml, func(*Server) uiReq {
+			return uiReq{method: http.MethodGet, path: "/upstream/m1/", headers: sameOrigin()}
+		})
+		assert.Equal(t, seen{"true", true}, got)
+	})
+
+	t.Run("without the hook", func(t *testing.T) {
+		yaml := strings.Replace(uiAuthTestConfig, "  - use: uiAuth\n    settings:\n      mode: none\n",
+			"  - use: anonymous\n    settings:\n      grants: [inference, {model: \"**\"}]\n", 1)
+		got := serve(t, yaml, func(*Server) uiReq {
+			return uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: sameOrigin()}
+		})
+		assert.Equal(t, seen{"", false}, got)
+	})
+}

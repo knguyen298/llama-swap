@@ -278,14 +278,16 @@ code.
   `URL.EscapedPath()`; the `llama-swap-ui-token` cookie works the same way
   on a keyless request that also passes `swaputil.SameOriginUIRequest`; any
   other key is denied; a keyless same-origin request allows with
-  `CredentialUI` and `operator`. Every other key is left to the next hooks.
+  `CredentialUI`, `operator` and `allowHeaderFlag: no-capture`. Every other
+  key is left to the next hooks.
 - Tokens are 32 random bytes, kept as SHA-256 digests, at most 256 open,
   120 seconds each. Finding and deleting a token happen under one lock.
   Expired tokens are removed on each mint and lookup. A reload builds a new
   hook, so open tokens stop working.
 - A token carries `inference` or `upstream`, the hook's `models` patterns,
-  `CredentialUIToken`, and a random name (`ui-token-` and 16 hex
-  characters from 8 bytes of `crypto/rand`) as the subject.
+  `allowHeaderFlag: no-capture` for Incognito, `CredentialUIToken`, and a
+  random name (`ui-token-` and 16 hex characters from 8 bytes of
+  `crypto/rand`) as the subject.
 - Outside the hook, because a hook only returns a decision:
   - `routes()` calls `auth.UITokens(s.authHooks)`. When it is not nil, it
     runs the chain with `acceptSession` false, registers
