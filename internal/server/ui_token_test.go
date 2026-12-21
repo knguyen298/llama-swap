@@ -203,6 +203,21 @@ func TestServer_UIAuthStaleSessionCookie(t *testing.T) {
 		w := uiReq{method: http.MethodGet, path: c.path, headers: uiPage, cookies: []*http.Cookie{session}}.serve(s)
 		assert.Equal(t, c.want, w.Code, "%s with a session cookie", c.path)
 	}
+
+	// Without the hook the cookie is a live session that a probe renews. With
+	// the hook the probe neither reports nor renews it, so the UI shows no
+	// sign-out button.
+	renew := map[string]string{"Sec-Fetch-Site": "same-origin", "Referer": "http://swap.test/prefix/ui/", uiSessionRenewHeader: "1"}
+	w = uiReq{method: http.MethodGet, path: uiSessionPath, headers: renew, cookies: []*http.Cookie{session}}.serve(plain)
+	require.Equal(t, http.StatusNoContent, w.Code)
+	require.Equal(t, "1", w.Header().Get(uiSessionActiveHeader))
+	require.NotEmpty(t, w.Result().Cookies())
+
+	w = uiReq{method: http.MethodGet, path: uiSessionPath, headers: renew, cookies: []*http.Cookie{session}}.serve(s)
+	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, "none", w.Header().Get(uiAuthModeHeader))
+	assert.Empty(t, w.Header().Values(uiSessionActiveHeader))
+	assert.Empty(t, w.Result().Cookies())
 }
 
 func TestServer_UIAuthCookiesNeverReachHandlers(t *testing.T) {
