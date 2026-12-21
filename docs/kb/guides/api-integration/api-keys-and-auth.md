@@ -564,7 +564,9 @@ http:
   `/api/` to llama-swap after the login and keeps `Host`.
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
   `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
-  `allow` fail with `cannot be used with allow`.
+  `allow` fail with `cannot be used with allow`. A file with `anonymous`
+  that sorts before the file with `uiAuth` fails with
+  `must come after uiAuth`.
 - **A keyless request gets more than `operator`.** A grant hook matches
   it. See [Grant hooks and the web UI](#grant-hooks-and-the-web-ui).
 - **`auth[0] (anonymous): must come after uiAuth`.** Before `uiAuth`,

@@ -1380,7 +1380,7 @@
                                         "mode": {
                                             "type": "string",
                                             "enum": ["none"],
-                                            "description": "How the hook knows the user. none: a reverse proxy in front of llama-swap does the login, and every request from the web UI's own page gets the operator grant. API requests still need a key."
+                                            "description": "How the hook knows the user. none: a reverse proxy in front of llama-swap does the login, and every request from the web UI's own page gets the operator grant and the no-capture header flag. API requests still need a key."
                                         },
                                         "upstreamApps": {
                                             "type": "boolean",
