@@ -35,9 +35,10 @@ hook, or checking or adding a grant.
       in lower case, e.g. `grant_model.go` for `Model`.
       The declaring functions are unexported, so kinds exist only in this
       package.
-- `internal/server/auth.go`: `CreateAuthMiddleware` runs the chain
-  (`runAuthChain`), and `isCrossSiteBasicAuth` is the GHSA-g4gp-qf3f-4x4w
-  check.
+- `internal/server/auth.go`: `CreateAuthMiddleware` runs the chain, and
+  `isCrossSiteBasicAuth` is the GHSA-g4gp-qf3f-4x4w check.
+  `CreateAuthMiddleware` calls `runAuthChain`, which takes the `uiAuth`
+  session switch.
 - `internal/server/ui_auth.go`: the UI session cookie and sign-in.
   `internal/server/ui_token.go`: `POST /api/ui/token`.
 - `internal/server/server.go`: `New` builds the hooks into
@@ -86,9 +87,8 @@ auth:
   fields are errors.
 - `validateAuth` (called from `LoadConfigFromReader`) checks: not both
   `apiKeys` and `auth`; `auth: []` is an error; settings present exactly when
-  the hook has a settings type; each `Settings.Validate()`; `allow` is last;
-  at most one `uiAuth`, not with `allow` or `tailcat.admin: true`, and no
-  `anonymous` before it.
+  the hook has a settings type; each `Settings.Validate()`; `allow` is last.
+  The `uiAuth` order rules apply too (see [The uiAuth hook](#the-uiauth-hook)).
   Errors look like `auth[1] (apiKeys): settings.keys[0]: ...`.
 - Macros and `${env.*}` are expanded before decoding, so settings values can
   use them with no extra code.
@@ -184,8 +184,8 @@ Building:
   Auth middleware checks the key in the cookie through the current hook chain
   and strips the cookie before the request goes downstream. Explicit API
   credentials take precedence. The encryption key is process-local and
-  survives a config reload, unless `ui.session.secret` sets it. With a
-  `uiAuth` hook, see [The uiAuth hook](#the-uiauth-hook).
+  survives a config reload, unless `ui.session.secret` sets it.
+  With a `uiAuth` hook, see [The uiAuth hook](#the-uiauth-hook).
 - The cookie seals the key with the sign-in time, the last renewal, an expiry
   set from `ui.session.ttl` and capped at `ui.session.maxLifetime` after
   sign-in, and the Secure flag and cookie path sign-in chose, which renewal
@@ -270,55 +270,85 @@ header flag table. `FlagNoCapture` is checked, with the `SkipCapture` grant, by
 
 ## The uiAuth hook
 
-The design and its reasons are in `ui-auth-hook.md`. This is the map of the
-code.
+The fork adds this hook. `ui-auth-hook.md` gives the full design and the
+reasons. This section is the map of the code.
 
-- `hook_uiauth.go` judges one credential per request: two keys pass; a
-  Bearer value that is an open token is taken out of the table and allows
-  if it is not expired and matches the request's method and
-  `URL.EscapedPath()`; the `llama-swap-ui-token` cookie works the same way
-  on a keyless request that also passes `swaputil.SameOriginUIRequest`; any
-  other key is denied; a keyless same-origin request allows with
-  `CredentialUI`, `operator` and `allowHeaderFlag: no-capture`. Every other
-  key is left to the next hooks.
-- Tokens are 32 random bytes, kept as SHA-256 digests, at most 256 open,
-  120 seconds each. Finding and deleting a token happen under one lock.
-  Expired tokens are removed on each mint and lookup. A reload builds a new
-  hook, so open tokens stop working.
-- A token carries `inference` or `upstream`, the hook's `models` patterns,
-  `allowHeaderFlag: no-capture` for Incognito, `CredentialUIToken`, and a
-  random name (`ui-token-` and 16 hex characters from 8 bytes of
-  `crypto/rand`) as the subject.
+- `hook_uiauth.go` judges one credential per request, in this order:
+  1. `readableKey` reads the key as `swaputil.ExtractAPIKeyWithSource`
+     does: a Basic password, a Bearer value or a non-empty `X-API-Key`. If
+     the key is a Bearer value and an open token, the token step decides.
+     An `X-API-Key` beside the token is ignored. Every other readable key
+     gets `Deny`, and the next hook runs.
+  2. A `llama-swap-ui-token` cookie that holds an open token goes to the
+     token step. Any other cookie value is ignored. If the request fails
+     `swaputil.SameOriginUIRequest`, the token is spent and the request
+     gets `Deny`.
+  3. A keyless request that fails the same-origin test gets `Pass`.
+  4. The rest goes to upstream's `anonymous` code. `newHookUIAuth` builds
+     it with `newHookAnonymous` and a fixed list: `operator` and
+     `allowHeaderFlag: no-capture`. With `upstreamApps: true`, the list
+     also holds `upstream` and one `model` grant for each `models` pattern.
+     That code gets a copy of the request from `withoutKeyHeaders`, with no
+     `Authorization` and no `X-API-Key`. A header with no readable key
+     therefore does not stop a request from the UI page. After `Allow`,
+     `uiAuth` sets `CredentialUI`.
+- The token step takes the token out of the table first, so every
+  request that presents an open token spends it. It allows the request
+  for a token that is not expired and that matches the method and
+  `URL.EscapedPath()` of the request. Otherwise it returns `Deny`.
+- Tokens are 32 random bytes from `crypto/rand`, base64url-encoded. The
+  table keeps one entry per open token: the SHA-256 digest, the method,
+  the path, the access grant and the expiry. At most 256 are open, for 120
+  seconds each. `take` hashes the value once and compares the digest with
+  every open entry with `crypto/subtle.ConstantTimeCompare`, with no early
+  exit, as `authFile` does. Finding
+  and deleting a token happen under one lock. Expired tokens are removed on
+  each mint and lookup. A reload builds a new hook, so open tokens stop
+  working. The table is run-time state that the token route writes, a
+  departure from "build everything in the constructor".
+- A token carries `inference` or `upstream`, the `models` patterns,
+  `allowHeaderFlag: no-capture` and `CredentialUIToken`. It has no subject,
+  so a `keyName` grant condition never matches it. The token route logs
+  each new token at debug level with the method and the path only.
+- `AuthUIAuthSettings.Validate` parses each `models` pattern with
+  `grant.Parse("model", ...)`.
 - Outside the hook, because a hook only returns a decision:
-  - `routes()` calls `auth.UITokens(s.authHooks)`. When it is not nil, it
-    runs the chain with `acceptSession` false, registers
-    `POST /api/ui/token`, and the session route refuses the key sign-in
+  - `routes()` calls `auth.UITokens(s.authHooks)`. With a result that is
+    not nil, it runs the chain with `acceptSession` false, adds
+    `POST /api/ui/token`, and the session route answers the key sign-in
     with 404.
-  - `uiSessions.authRequests` with `accept` false does not read the session
-    cookie and removes the whole `Cookie` header from the handler's copy.
-    The hooks' copy keeps the other cookies. With no session, no stream
-    gets a session end, so `uiSessionStreamContext` never cuts one.
-  - `runAuthChain` is `CreateAuthMiddleware` with `acceptSession`. After the
-    grant hooks run, it removes `Authorization` from the handler's copy of
-    a `CredentialUIToken` request. The peer strip (`StripAuthHeaders`) does
-    not cover a local model or a peer with `enablePassthroughAuth`.
+  - `uiSessions.authRequests` with `accept` false does not read the
+    session cookie. It removes the whole `Cookie` header from the copy of
+    the handler. The copy of the hooks keeps the other cookies. With no
+    session, no stream gets a session end, so `uiSessionStreamContext`
+    never cuts one.
+  - `runAuthChain` is `CreateAuthMiddleware` with `acceptSession`. After
+    the grant hooks run, it removes `Authorization` from the copy of the
+    handler for a `CredentialUIToken` request. The peer strip
+    (`StripAuthHeaders`) does not cover a local model or a peer with
+    `enablePassthroughAuth`.
   - `GET /api/ui/session` adds `X-Llama-Swap-UI-Auth: <mode>` to every
     response, failed ones too, and the UI turns on its token logic. It does
-    not call `uiSessions.probe`, so it never sends `X-Llama-Swap-Session`
+    not call `uiSessions.probe`. So it never sends `X-Llama-Swap-Session`
     or renews a session cookie, and the UI shows no sign-out button.
-    `DELETE /api/ui/session` works as without the hook: it expires a
-    session cookie that the server ignores.
-  - The token route accepts only `CredentialUI`. It looks up the route with
-    `mux.Handler` and its grant in the route table. It accepts `inference`
-    routes and `GET /upstream/<model>/`, and refuses a path that is not
-    clean. It refuses a `prefix` that is not empty or a clean rooted path
-    with a 400. It sets the cookie only for `GET /v1/realtime`, with the
-    path `prefix` plus `/v1/realtime`, and `Secure` from
-    `uiSessionCookieFor`.
-  - `inflightTracker.Add` copies the subject into `Metadata` as
-    `auth_subject`, only for `CredentialUIToken`.
-  - `validateAuthHooks` allows at most one `uiAuth`, and refuses it with
-    `allow`, with `tailcat.admin: true`, or after an `anonymous` hook.
+    `DELETE /api/ui/session` expires a session cookie that the server
+    ignores.
+  - The token route asks `canMintUIToken(r)` in
+    `internal/server/authgrants.go`, which is true only for
+    `CredentialUI`. It looks up the route with `mux.Handler` and its grant
+    in the route table. It accepts `inference` routes and
+    `GET /upstream/<model>/`, and refuses a path that is not clean. A
+    `prefix` that is not empty or a clean rooted path gets a 400. The route
+    sets the cookie only for `GET /v1/realtime`, with the path `prefix`
+    plus `/v1/realtime`, and `Secure` from `uiSessionCookieFor`.
+  - `inflightTracker.Add` adds the metadata entry
+    `client: llama-swap UI` to a `CredentialUIToken` request. The Meta
+    column of the in-flight table shows it.
+  - `validateAuthHooks` applies the order rules. `uiAuth` comes below
+    every hook except `anonymous`. `anonymous` comes below `uiAuth`. The
+    list holds at most one `uiAuth`, and not together with `allow` or
+    `tailcat.admin: true`. The schema cannot compare list positions, so
+    only `validateAuthHooks` applies the order rules.
 
 ## Grants
 
@@ -509,8 +539,8 @@ Example: a hook named `myHook` with a `path` setting.
 - `POST /api/ui/token` exists only with a `uiAuth` hook, so
   `TestServer_RouteAccess` runs once without hooks and once with one.
   `uiAuthServer` in
-  `internal/server/ui_token_test.go` builds a server with `uiAuth` and
-  `apiKeys`.
+  `internal/server/ui_token_test.go` builds a server with `apiKeys` above
+  `uiAuth`.
 - `stubHook` in `internal/server/auth_test.go` returns a fixed decision or
   error, for testing the runner without real hooks.
 - To test a handler's grant check, build an `Identity`, set its grants and

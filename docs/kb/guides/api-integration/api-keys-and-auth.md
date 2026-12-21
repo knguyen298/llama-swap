@@ -1,6 +1,6 @@
 ---
 title: API keys, access control, and keeping secrets out of your config
-summary: Require API keys with apiKeys or an auth hook chain, limit keys with authFile grants, let keyless requests in with anonymous, let a login proxy sign in web UI users with uiAuth, add grants by request.
+summary: Require API keys with apiKeys or an auth hook chain, limit keys with authFile grants, let keyless requests in with anonymous, let a login proxy sign in UI users with uiAuth, add grants by request.
 category: guides
 tags: [security, api-keys, auth, authfile, anonymous, grants, roles, grant-hooks, source-ip, tailcat, lan, no-capture, skip-capture, secrets, env, rate-limit, users, permissions, access-control, hash, sha256, uiauth, web-ui, reverse-proxy, authelia, traefik, login]
 config_keys: [apiKeys, auth, grants, macros, peers.*.apiKey, peers.*.enablePassthroughAuth, models.*.env, models.*.disablePassthroughAuth, ui.session, ui.session.ttl, ui.session.maxLifetime, ui.session.secret]
@@ -113,8 +113,8 @@ The hooks:
   sends either header, even empty or with a wrong key, is not anonymous: it
   gets a 401 if no other hook accepts it.
 - `uiAuth`: turns off the web UI sign-in, for a reverse proxy that logs
-  users in. API requests still need a key. See
-  [the uiAuth hook](#letting-a-reverse-proxy-log-in-web-ui-users-the-uiauth-hook).
+  users in. API requests still need a key. It comes below every key hook.
+  See [the uiAuth hook](#letting-a-reverse-proxy-log-in-web-ui-users-the-uiauth-hook).
 
 To let requests without a key use one model while keys keep their own access:
 
@@ -411,65 +411,77 @@ clients. If a browser app on another origin gets that 403, have it send
 
 ## Letting a reverse proxy log in web UI users: the uiAuth hook
 
-If a proxy such as Authelia, oauth2-proxy or Cloudflare Access already logs
-people in, the `uiAuth` hook makes that login the only one for the web UI.
-API clients keep using keys:
+A proxy such as Authelia, oauth2-proxy or Cloudflare Access can log people
+in. The `uiAuth` hook then makes that login the only one for the web UI.
+API clients keep their keys. In one line: `uiAuth` is `anonymous` with
+fixed grants, limited to requests from the UI page, plus one-use tokens for
+the Playground, Help and the Load button.
 
 ```yaml
 auth:
-  - use: uiAuth
+  - use: apiKeys            # key hooks first
+    settings:
+      keys: ["${env.LLAMA_SWAP_KEY}"]
+  - use: uiAuth             # below every key hook
     settings:
       mode: none            # required; the only mode
       upstreamApps: false   # optional; true also opens the upstream app pages
-      models: ["**"]        # optional; models that the web UI may use
-  - use: apiKeys
-    settings:
-      keys: ["${env.LLAMA_SWAP_KEY}"]
+      models: ["**"]        # optional; models that the web UI can use
 ```
 
 What changes with the hook:
 
-- The web UI shows no sign-in form. Every request from the UI's own page
-  gets the `operator` grant: every UI page, unloads and logs.
+- The web UI shows no sign-in form. Every request without a key from the
+  UI's own page gets the `operator` grant: every UI page, unloads and logs.
 - The Playground, the Help page and the Load button get a one-use token
   from `POST /api/ui/token` for each model request. A token works once,
-  expires after 120 seconds and can use the models in `models`.
+  expires after 120 seconds and can use the models in `models`. Each
+  request that sends a token uses it up, also a request that fails.
 - A request without a key that does not come from the UI's own page gets a
   `401`. A request without a key from the UI's own page to a model route,
   without a token, gets a `403`.
-- API keys work as before. A wrong key still gets a `401`.
+- API keys work as before. A wrong key gets a `401`, also from the UI's own
+  page. With a token in `Authorization`, the token decides, and an
+  `x-api-key` beside it is ignored.
+- A header that holds no key, such as an empty `Authorization`, `Bearer`
+  with no value, `Authorization: Negotiate ...` or an empty `x-api-key`,
+  does not stop the web UI. `anonymous` refuses such a header, and
+  `uiAuth` ignores it for requests from the UI's own page only.
 - The key sign-in is off: `POST /api/ui/session` answers `404`, and an old
   session cookie is ignored. `ui.session` has no effect, and the sidebar
   shows no sign-out button. Use the proxy's logout.
 - No cookie reaches a model server, a peer or an upstream app. Only
   `Cookie` and the token's `Authorization` are removed. Identity headers
   that the proxy adds, such as `Remote-User`, `Cf-Access-Jwt-Assertion` or
-  `X-Forwarded-Access-Token`, still reach local model servers, as they do
-  without the hook. Remove them in the proxy if a model server should not
-  see them.
-- **Settings > Privacy > Incognito** works. The web UI's requests and
+  `X-Forwarded-Access-Token`, reach local model servers, as they do
+  without the hook. If a model server must not see them, remove them in
+  the proxy.
+- `Settings > Privacy > Incognito` works. The web UI's requests and
   tokens get `allowHeaderFlag: no-capture`, and no other header flag.
 - `upstreamApps: true` opens `/upstream/<model>/`, `/comfyui/` and
   `/audiocpp/` to the web UI. These pages then get model access without a
   token. Upstream apps that need their own cookies do not work.
 
-The list can hold one `uiAuth` hook. It cannot hold `allow` as well,
-because `allow` lets every request in without a key. An `anonymous` hook
-must come after `uiAuth`.
+The order of the list is fixed: key hooks first, then `uiAuth`, then any
+`anonymous` hooks. `uiAuth` and the key hooks never let in the same
+request, so the order changes no result. It keeps the list readable from
+the most specific hook to the broadest. The list can hold one `uiAuth`
+hook. It cannot hold `allow` as well, because `allow` lets every request in
+without a key.
 
-**Warning: `anonymous` after `uiAuth` with the `inference` grant opens the
-model routes to requests without a key.** `uiAuth` passes on each request
+**Warning:** `anonymous` after `uiAuth` with the `inference` grant opens
+the model routes to requests without a key. `uiAuth` passes on each request
 without a key that does not come from the UI's own page, such as a `curl`
 call. `anonymous` then lets it in with its grants:
 
 ```yaml
 auth:
-  - use: uiAuth
-    settings:
-      mode: none
   - use: apiKeys
     settings:
       keys: ["${env.LLAMA_SWAP_KEY}"]
+  - use: uiAuth
+    settings:
+      mode: none
   - use: anonymous    # anyone who reaches llama-swap can use small-model
     settings:
       grants: [inference, {model: small-model}]
@@ -483,7 +495,8 @@ person who writes a grant rule chooses who gets it.
 
 - A request with fake browser headers counts as a web UI request, so it
   gets the same grants.
-- A `keyName(*)` condition matches a token, because each token has a name.
+- A `keyName` condition never matches a web UI request or a token. They
+  have no key name. So `keyName(*)` keeps a grant for requests with a key.
 - Behind the proxy, `sourceIP` sees the proxy's address.
 
 For example, this hook gives `inference` to every Tailcat client:
@@ -504,7 +517,7 @@ some clients need the grant, list their node keys in `nodes`.
 
 ### Proxy setup
 
-llama-swap cannot check these rules. You must make sure that:
+llama-swap cannot enforce these rules. You must make sure that:
 
 - Only the login proxy can reach llama-swap, on every published port.
 - A proxy rule that skips the login covers only model paths, such as
@@ -512,7 +525,8 @@ llama-swap cannot check these rules. You must make sure that:
   `/api/` gives `operator` to anyone. With `upstreamApps: true`, it must
   not cover `/upstream/`, `/comfyui/` or `/audiocpp/` either.
 - The proxy passes `Authorization` and `X-API-Key` from the browser
-  unchanged and adds no `Authorization` header of its own.
+  unchanged, and it adds no key of its own, such as HTTP Basic or a Bearer
+  value.
 - The proxy passes the original `Host` header (Traefik's default
   `passHostHeader: true`).
 
@@ -542,41 +556,58 @@ http:
 - **llama-swap is reachable without the proxy.** Anyone who can reach it
   can fake the browser headers and get `operator`, then make tokens. This
   includes a web page in a browser that can reach llama-swap directly, for
-  example on the same network: the hook does not check `Host`, so DNS
-  rebinding makes the page's requests same-origin.
+  example on the same network. The hook does not read `Host`, so DNS
+  rebinding makes the requests of that page same-origin.
 - **A proxy that logs users in with HTTP Basic, or adds a Bearer header.**
-  The web UI's requests then carry a key, and the hook leaves them to the
-  key hooks, which refuse them. Use a cookie-based login.
+  The web UI's requests then carry a key. `uiAuth` refuses every key that
+  is not a token, so the UI gets `401`. If the proxy removes the header
+  after the login, the UI pages work, but the Playground does not. Its
+  token replaces the Basic login in `Authorization`, so the proxy refuses
+  the model requests. Use a cookie-based login.
+- **The proxy sends a request again after llama-swap received it.** Some
+  proxies retry after a timeout or a broken connection. The first copy
+  uses up the token, so the second copy gets `401`. Turn off retries for
+  llama-swap in the proxy.
+- **The proxy rewrites the path.** A token works only for the method and
+  the path that the UI asked for. A proxy that changes the path, other
+  than the removal of a mount prefix, makes every token fail with `401`.
 - **The proxy changes `Host`.** Browsers without fetch metadata then fail
   the same-origin test, and the web UI gets `401`.
+- **`auth[1] (apiKeys): must come before uiAuth`.** A key hook is below
+  `uiAuth`. Move every key hook above `uiAuth`. With `-config-dir`, a file
+  with a key hook that sorts after the file with `uiAuth` fails the same
+  way. The schema cannot compare list positions. llama-swap reports it at
+  startup, at reload and with `-validate`.
+- **`auth[0] (anonymous): must come after uiAuth`.** Before `uiAuth`,
+  `anonymous` takes every request without a key, the web UI's too. Move
+  `anonymous` below `uiAuth`. A file with `anonymous` that sorts before the
+  file with `uiAuth` fails the same way.
+- With `-config-dir`, two files that each add a `uiAuth` hook fail with
+  `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
+  `allow` fail with `cannot be used with allow`.
 - **`uiAuth` with `tailcat.admin: true`** fails to load. Tailcat clients do
   not pass through the login proxy.
 - **An upstream app link returns `403`.** Set `upstreamApps: true`.
+- **A keyless request gets more than `operator`.** A grant hook matches
+  it. See [Grant hooks and the web UI](#grant-hooks-and-the-web-ui).
 - **The proxy login ends while the UI is open.** The UI reloads the page,
   so the proxy asks for a login again. It never shows the key form.
 - **The UI does not reload after the login ends.** The proxy sends its
   login page as a `200` answer, with no redirect and no `401`. The UI
   cannot tell that answer from a real one. Set the proxy to redirect or to
   answer `401`.
-- **"Could not reach the UI after logging in. Your proxy may be
-  misconfigured."** The UI reloaded less than 30 seconds ago and still gets
-  a login page or a `401` from `/api/ui/session`. Check that the proxy sends
-  `/api/` to llama-swap after the login and keeps `Host`.
-- With `-config-dir`, two files that each add a `uiAuth` hook fail with
-  `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
-  `allow` fail with `cannot be used with allow`. A file with `anonymous`
-  that sorts before the file with `uiAuth` fails with
-  `must come after uiAuth`.
-- **A keyless request gets more than `operator`.** A grant hook matches
-  it. See [Grant hooks and the web UI](#grant-hooks-and-the-web-ui).
-- **`auth[0] (anonymous): must come after uiAuth`.** Before `uiAuth`,
-  `anonymous` takes every request without a key, the web UI's too. Move
-  `anonymous` below `uiAuth`. The schema cannot check this order, so only
-  config loading and `-validate` report it.
+- **`llama-swap refused this request. A proxy can cause this if it retries requests or adds key headers.`**
+  When llama-swap refuses a token and the login is still good, the
+  Playground or the Help page shows this message. Look for one of the
+  proxy causes above.
+- **`Could not reach the UI after logging in. Your proxy may be misconfigured.`**
+  The UI reloaded less than 30 seconds ago and still gets a login page or a
+  `401` from `/api/ui/session`. Make sure that the proxy sends `/api/` to
+  llama-swap after the login and keeps `Host`.
 
-Each new token is logged at info level with a random name, such as
-`ui-token-3f9a1c2e7b04d851`. The in-flight list shows the same name as `auth_subject` on
-the request that the token opened.
+llama-swap logs each new token at debug level with the method and the
+path. The Meta column of the in-flight list shows `client: llama-swap UI`
+on a request that a token opened.
 
 ## Keep the keys out of the file
 

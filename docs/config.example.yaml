@@ -295,24 +295,28 @@ apiKeys:
 #     users in. Requests from the UI's own page get the operator grant and
 #     the no-capture header flag, and its model requests use one-use
 #     tokens. API requests still need a key. At most one, not with allow,
-#     and not with tailcat.admin: true. An anonymous hook must come after
-#     it. See the API keys and auth guide for the proxy rules.
+#     and not with tailcat.admin: true. Every key hook must come before it,
+#     and an anonymous hook must come after it. See the API keys and auth
+#     guide for the proxy rules.
 #     - settings.mode: required, the only value is none
 #     - settings.upstreamApps: default false; true also opens the upstream
 #       app pages (/upstream/, /comfyui/, /audiocpp/) to the web UI
-#     - settings.models: default ["**"]; models the web UI may use
+#     - settings.models: default ["**"]; models the web UI can use
 # - kept commented because this example sets apiKeys above
 #
 # auth:
-#   - use: uiAuth
-#     settings:
-#       mode: none
 #   - use: authFile
 #     settings:
 #       path: /etc/llama-swap/auth.yaml
 #   - use: apiKeys
 #     settings:
 #       keys: ["${env.API_KEY_1}"]
+#   - use: uiAuth
+#     settings:
+#       mode: none
+#   - use: anonymous   # anyone who reaches llama-swap can use small-model
+#     settings:
+#       grants: [inference, {model: small-model}]
 
 # grants: add grants to requests auth already allowed, by what is true of them
 # - optional; every hook runs and each match adds its grants
