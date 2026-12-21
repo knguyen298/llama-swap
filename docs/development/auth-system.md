@@ -293,17 +293,25 @@ code.
     with 404.
   - `uiSessions.authRequests` with `accept` false does not read the session
     cookie and removes the whole `Cookie` header from the handler's copy.
-    The hooks' copy keeps the other cookies.
-  - `runAuthChain` removes `Authorization` from the handler's copy of a
-    `CredentialUIToken` request.
+    The hooks' copy keeps the other cookies. With no session, no stream
+    gets a session end, so `uiSessionStreamContext` never cuts one.
+  - `runAuthChain` is `CreateAuthMiddleware` with `acceptSession`. After the
+    grant hooks run, it removes `Authorization` from the handler's copy of
+    a `CredentialUIToken` request. The peer strip (`StripAuthHeaders`) does
+    not cover a local model or a peer with `enablePassthroughAuth`.
   - `GET /api/ui/session` adds `X-Llama-Swap-UI-Auth: <mode>` to every
-    response, failed ones too, and the UI turns on its token logic.
+    response, failed ones too, and the UI turns on its token logic. It does
+    not call `uiSessions.probe`, so it never sends `X-Llama-Swap-Session`
+    or renews a session cookie, and the UI shows no sign-out button.
+    `DELETE /api/ui/session` works as without the hook: it expires a
+    session cookie that the server ignores.
   - The token route accepts only `CredentialUI`. It looks up the route with
     `mux.Handler` and its grant in the route table. It accepts `inference`
     routes and `GET /upstream/<model>/`, and refuses a path that is not
     clean. It refuses a `prefix` that is not empty or a clean rooted path
     with a 400. It sets the cookie only for `GET /v1/realtime`, with the
-    path `prefix` plus `/v1/realtime`.
+    path `prefix` plus `/v1/realtime`, and `Secure` from
+    `uiSessionCookieFor`.
   - `inflightTracker.Add` copies the subject into `Metadata` as
     `auth_subject`, only for `CredentialUIToken`.
   - `validateAuthHooks` allows at most one `uiAuth`, and refuses it with

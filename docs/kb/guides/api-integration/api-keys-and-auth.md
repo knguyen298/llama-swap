@@ -4,7 +4,7 @@ summary: Require API keys with apiKeys or an auth hook chain, limit keys with au
 category: guides
 tags: [security, api-keys, auth, authfile, anonymous, grants, roles, grant-hooks, source-ip, tailcat, lan, no-capture, skip-capture, secrets, env, rate-limit, users, permissions, access-control, hash, sha256, uiauth, web-ui, reverse-proxy, authelia, traefik, login]
 config_keys: [apiKeys, auth, grants, macros, peers.*.apiKey, peers.*.enablePassthroughAuth, models.*.env, models.*.disablePassthroughAuth, ui.session, ui.session.ttl, ui.session.maxLifetime, ui.session.secret]
-updated: 2026-12-18
+updated: 2026-12-21
 ---
 
 # API keys and keeping secrets out of your config
@@ -438,7 +438,8 @@ What changes with the hook:
   without a token, gets a `403`.
 - API keys work as before. A wrong key still gets a `401`.
 - The key sign-in is off: `POST /api/ui/session` answers `404`, and an old
-  session cookie is ignored.
+  session cookie is ignored. `ui.session` has no effect, and the sidebar
+  shows no sign-out button. Use the proxy's logout.
 - No cookie reaches a model server, a peer or an upstream app. Only
   `Cookie` and the token's `Authorization` are removed. Identity headers
   that the proxy adds, such as `Remote-User`, `Cf-Access-Jwt-Assertion` or
@@ -515,6 +516,18 @@ http:
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
   `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
   `allow` fail with `cannot be used with allow`.
+- **Incognito in Settings has no effect.** A UI token has no
+  `allowHeaderFlag` grant, so llama-swap removes the
+  `x-llama-swap-no-capture` header from the Playground's requests.
+- **A keyless request gets more than `operator`.** Grant hooks also add
+  grants to the web UI's requests and tokens. A request with fake browser
+  headers counts as a web UI request, so it gets them too. A
+  `keyName(*)` condition matches a token, because each token has a name.
+- **`anonymous` with `uiAuth`.** The first hook that allows a request
+  wins. With `anonymous` before `uiAuth`, `anonymous` takes every request
+  without a key, the web UI's too. The web UI then gets `403`. With
+  `anonymous` after `uiAuth`, a request without a key and without browser
+  headers gets the grants of `anonymous`, model access included.
 
 Each new token is logged at info level with a random name, such as
 `ui-token-3f9a1c2e7b04d851`. The in-flight list shows the same name as `auth_subject` on
