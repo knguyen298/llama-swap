@@ -1015,7 +1015,8 @@ UI:
 - In `modelLogsSession.test.ts`, after `none` mode, a burst of model log
   failures starts one session check. The test covers a thrown `fetch`, a
   502 and a redirect, each over several retries. After a stream opens, a
-  new failure starts a new check. A 401 starts one check and stops the
+  new failure starts a new check, also when the stream opened after
+  earlier failures and then breaks. A 401 starts one check and stops the
   loop. A failed check reloads once. Without `none` mode, a thrown
   `fetch`, a 502 or a redirect starts no check, and a 401 shows the key
   form.

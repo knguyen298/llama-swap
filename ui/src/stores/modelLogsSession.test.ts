@@ -30,6 +30,17 @@ function logStream(): Response {
   return new Response("log line\n", { status: 200 });
 }
 
+// A stream that opens, sends one line, then breaks.
+function brokenStream(): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("log line\n"));
+      controller.error(new TypeError("network error"));
+    },
+  });
+  return new Response(body, { status: 200 });
+}
+
 function redirected(): Response {
   const response = new Response("<html>login</html>", { status: 200 });
   Object.defineProperty(response, "redirected", { value: true });
@@ -100,6 +111,20 @@ describe("model log failures after none mode", () => {
       if (isSession(input)) return Promise.resolve(noneSession(204));
       calls++;
       return calls === 3 ? Promise.resolve(logStream()) : Promise.reject(new TypeError("Failed to fetch"));
+    });
+
+    await runLogs(5);
+    expect(logCalls()).toBeGreaterThanOrEqual(5);
+    expect(sessionCalls()).toBe(2);
+  });
+
+  it("starts a new check when a stream opens after failures and then breaks", async () => {
+    await enterNoneMode();
+    let calls = 0;
+    fetchMock.mockImplementation((input) => {
+      if (isSession(input)) return Promise.resolve(noneSession(204));
+      calls++;
+      return calls === 3 ? Promise.resolve(brokenStream()) : Promise.reject(new TypeError("Failed to fetch"));
     });
 
     await runLogs(5);
