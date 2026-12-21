@@ -149,7 +149,7 @@ func TestConfig_SchemaChecksAuthHooks(t *testing.T) {
 		`"auth":null`,
 		`"auth":null,"apiKeys":["k1"]`,
 		`"auth":[{"use":"authFile","settings":{"path":"/etc/llama-swap/auth.yaml"}},{"use":"apiKeys","settings":{"keys":["k1"]}}]`,
-		`"auth":[{"use":"uiAuth","settings":{"mode":"none"}},{"use":"apiKeys","settings":{"keys":["k1"]}}]`,
+		`"auth":[{"use":"apiKeys","settings":{"keys":["k1"]}},{"use":"uiAuth","settings":{"mode":"none"}}]`,
 		`"auth":[{"use":"uiAuth","settings":{"mode":"none","upstreamApps":true,"models":["local/*","**"]}}]`,
 		`"auth":[{"use":"apiKeys","settings":{"keys":["k1"]}},{"use":"allow"}]`,
 	} {
