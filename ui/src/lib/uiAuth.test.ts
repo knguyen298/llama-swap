@@ -14,6 +14,7 @@ let {
   renewOnActivity,
   signOut,
   signedIn,
+  tokenRefusedMessage,
   uiAuthMode,
 } = await import("./uiAuth");
 let { incognito } = await import("../stores/incognito");
@@ -30,6 +31,7 @@ async function loadPage() {
     renewOnActivity,
     signOut,
     signedIn,
+    tokenRefusedMessage,
     uiAuthMode,
   } = await import("./uiAuth"));
   ({ incognito } = await import("../stores/incognito"));
@@ -921,6 +923,102 @@ describe("a 401 without the mode header", () => {
     expect(reload).toHaveBeenCalledTimes(1);
     expect(get(proxyLogin)).toBe("stuck");
     expect(get(loginRequired)).toBe(false);
+  });
+});
+
+describe("a refused token while the session is fine", () => {
+  // Two token requests that each get a 401, and the session check after them.
+  function refusedTwice(session: Response | Error) {
+    fetchMock
+      .mockResolvedValueOnce(tokenResponse("tok-1"))
+      .mockResolvedValueOnce(new Response("refused tok-1", { status: 401 }))
+      .mockResolvedValueOnce(tokenResponse("tok-2"))
+      .mockResolvedValueOnce(new Response("refused tok-2", { status: 401 }));
+    if (session instanceof Error) fetchMock.mockRejectedValueOnce(session);
+    else fetchMock.mockResolvedValueOnce(session);
+  }
+
+  it("checks the session first, then returns a short 401 without token details", async () => {
+    await enterNoneMode();
+    refusedTwice(noneSession(204));
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(fetchMock.mock.calls[4]?.[0]).toBe("/prefix/api/ui/session");
+    expect(response.status).toBe(401);
+    expect(response.statusText).toBe(tokenRefusedMessage);
+    const text = await response.text();
+    expect(text).toBe("llama-swap refused this request. A proxy can cause this if it retries requests or adds key headers.");
+    expect(text).not.toContain("tok-");
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(loginRequired)).toBe(false);
+  });
+
+  it("shows the message in the Playground and the Help page", async () => {
+    await enterNoneMode();
+    refusedTwice(noneSession(204));
+    const { streamChatCompletion } = await import("./chatApi");
+    const stream = streamChatCompletion("m1", [{ role: "user", content: "hi" }]);
+    await expect(stream.next()).rejects.toThrow(`Chat API error: 401 - ${tokenRefusedMessage}`);
+  });
+
+  it("takes the reload path when the session check fails", async () => {
+    await enterNoneMode();
+    refusedTwice(noneSession(401));
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(await response.text()).toBe("refused tok-2");
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(get(proxyLogin)).toBe("reloading");
+  });
+
+  it("keeps the server's answer when the session check throws", async () => {
+    await enterNoneMode();
+    refusedTwice(new TypeError("Failed to fetch"));
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(await response.text()).toBe("refused tok-2");
+  });
+
+  it("keeps the server's answer when the session check fails with a server error", async () => {
+    await enterNoneMode();
+    refusedTwice(new Response(null, { status: 502 }));
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(await response.text()).toBe("refused tok-2");
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("keeps the server's answer when a config reload removed the hook", async () => {
+    await enterNoneMode();
+    refusedTwice(new Response(null, { status: 204 }));
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(await response.text()).toBe("refused tok-2");
+    expect(uiAuthMode()).toBe("");
+  });
+
+  it("keeps a 403 from the model route", async () => {
+    await enterNoneMode();
+    fetchMock
+      .mockResolvedValueOnce(tokenResponse("tok-1"))
+      .mockResolvedValueOnce(new Response("model not allowed", { status: 403 }))
+      .mockResolvedValueOnce(noneSession(204));
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(response.status).toBe(403);
+    expect(await response.text()).toBe("model not allowed");
+  });
+
+  it("keeps a 401 from the token route", async () => {
+    await enterNoneMode();
+    fetchMock
+      .mockResolvedValueOnce(new Response("token route refused", { status: 401 }))
+      .mockResolvedValueOnce(new Response("token route refused", { status: 401 }))
+      .mockResolvedValueOnce(noneSession(204));
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(response.status).toBe(401);
+    expect(await response.text()).toBe("token route refused");
   });
 });
 
