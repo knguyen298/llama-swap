@@ -15,18 +15,19 @@ Without the hook, llama-swap works exactly as upstream llama-swap does now.
 
 ## Background
 
-This section describes upstream llama-swap. The design builds on it.
+This section describes upstream llama-swap v285. The design builds on it.
 
 ### Hooks
 
 The `auth` configuration key is an ordered list of hooks. A hook is one
-check that runs on every request. Upstream has three hooks:
+check that runs on every request. Upstream has four hooks:
 
 | Hook | What it does |
 |---|---|
-| `apiKeys` | Accepts the keys in its list. Each key gets `root`. |
+| `apiKeys` | Accepts the keys in its list. Each key gets full access. |
 | `authFile` | Accepts the keys in a separate file, each with its own grants. |
-| `allow` | Accepts every request and gives it `root`. It must be last. |
+| `anonymous` | Accepts a request with no `Authorization` and no `X-API-Key` header. It gives only the grants in its settings. |
+| `allow` | Accepts every request and gives it full access. It must be last. |
 
 llama-swap runs the hooks from top to bottom. Each hook returns one of three
 decisions:
@@ -43,6 +44,12 @@ If no hook allows the request, the request gets a 401. With no `auth` and no
 A hook only returns a decision. It cannot write a response, redirect, or
 set a cookie (`auth-system.md`). A hook must not start goroutines.
 
+The top-level `grants` key is a list of grant hooks. They run after a hook
+allows a request. Each grant hook has a condition, for example on the
+source address, the key name or the Tailcat node. A grant hook adds its
+grants to each request that matches its condition.
+A grant hook never lets in a request that the hooks refused.
+
 ### Grants
 
 A grant is a permission that an allowed request carries. Each route needs
@@ -54,7 +61,13 @@ one access grant, so the grants sort the routes into groups:
 | `upstream` | `/upstream/<model>/...`, `/comfyui/...` and `/audiocpp/...` |
 | `operator` | The UI sign-in, `/api/*`, `/logs`, `/logs/stream`, `/metrics`, `/running` and `/unload` |
 | `model: <pattern>` | Which models a request can use, together with `inference` or `upstream` |
-| `root` | Every route and every model |
+| `allowHeaderFlag: <pattern>` | Which `x-llama-swap-<flag>` headers a request can send, such as `no-capture` |
+| `skipCapture` | Keeps the request out of the capture store |
+
+Full access is a fixed list, `grant.FullAccess`: `inference`, `operator`,
+`upstream`, `model: "**"` and `allowHeaderFlag: "*"`. Upstream removed the
+`root` grant in v285. The auth middleware removes each `x-llama-swap-*`
+header that the request has no `allowHeaderFlag` grant for.
 
 Some routes need no grant: `/health`, `/wol-health`, the redirects, the
 static UI files under `/ui/` and `/favicon.ico`. The route table records the
@@ -68,13 +81,18 @@ The UI loads its static files with no key. It then calls
 1. The user types an API key that has `operator`.
 2. The server encrypts the key into the `llama-swap-ui-session` cookie. The
    cookie is `HttpOnly` and `SameSite=Strict`.
-3. On each later request, `uiSessionAuthRequests` decrypts the cookie. It
+3. On each later request, `uiSessions.authRequests` decrypts the cookie. It
    makes two copies of the request. The hooks see a copy with the key in
    `Authorization`. The handler sees a copy without the session cookie.
 4. The server accepts the cookie only from the UI's own page. It uses
    `sameOriginUIRequest`: `Sec-Fetch-Site` is `same-origin` or `none`, or,
    without that header, the `Origin` or `Referer` host equals `Host`. A
    request with none of these headers fails the test.
+5. The cookie also holds the sign-in time, the last renewal and an expiry
+   from `ui.session`. The UI renews the session on page load, clicks and
+   key presses. A session probe that the cookie let in returns
+   `X-Llama-Swap-Session: 1`. The UI then shows a sign-out button, which
+   sends `DELETE /api/ui/session`.
 
 `Sec-Fetch-Site` is a header that browsers add. It says whether the page
 that started the request belongs to the same site. Scripts can fake it, but
@@ -199,13 +217,20 @@ auth:
   includes peer models. `Validate()` refuses an empty entry. It also refuses
   an empty list (`models: []`), because a reader can take it as "no models"
   or as "every model".
-  The hook constructor parses each pattern with `internal/auth/grant`,
-  because `config` imports nothing from `auth`.
-- The list can hold at most one `uiAuth` hook, in any position.
+  The hook constructor parses each pattern with `internal/auth/grant`.
+- The list can hold at most one `uiAuth` hook.
   Configuration load refuses a list with both `uiAuth` and `allow`, because
-  `allow` opens the model routes to keyless requests. With `-config-dir`,
-  the files join in name order, and both rules apply to the joined list.
-  The schema checks the `allow` rule in one file.
+  `allow` opens the model routes to keyless requests. It also refuses an
+  `anonymous` hook before `uiAuth`, with
+  `auth[N] (anonymous): must come after uiAuth`. With `-config-dir`,
+  the files join in name order, and the rules apply to the joined list.
+  The schema checks the `allow` rule in one file. It does not check the
+  `anonymous` rule, because a draft-07 schema cannot compare the positions
+  of two items in a list.
+- An `anonymous` hook after `uiAuth` is allowed. It gets each request that
+  `uiAuth` passes on: a keyless request without browser headers, or a
+  cross-site one. If `anonymous` gives `inference`, such a request reaches
+  the model routes with no key and no token.
 
 ## How the hook decides
 
@@ -240,9 +265,14 @@ The grants of an allowed request:
 
 | Case | Credential | Grants |
 |---|---|---|
-| Keyless, same-origin | `CredentialUI` | `operator`. With `upstreamApps: true`, also `upstream` and `models` |
-| Token for an inference route | `CredentialUIToken` | `inference` and `models` |
-| Token for `GET /upstream/<model>/` | `CredentialUIToken` | `upstream` and `models` |
+| Keyless, same-origin | `CredentialUI` | `operator` and `allowHeaderFlag: no-capture`. With `upstreamApps: true`, also `upstream` and `models` |
+| Token for an inference route | `CredentialUIToken` | `inference`, `models` and `allowHeaderFlag: no-capture` |
+| Token for `GET /upstream/<model>/` | `CredentialUIToken` | `upstream`, `models` and `allowHeaderFlag: no-capture` |
+
+The `allowHeaderFlag: no-capture` grant lets Incognito in the UI's
+Settings work. With Incognito on, the UI sends `X-Llama-Swap-No-Capture` on
+each model request, and the server then stores no capture of the request.
+The hook gives no other header flag.
 
 Grants then sort the routes, so the hook holds no list of routes. A keyless
 request to `/v1/chat/completions` gets a 403, because `operator` does not
@@ -304,8 +334,8 @@ A token lets one Playground or Help request pass the inference check.
    `llama-swap-ui-token`. The cookie is `HttpOnly` and `SameSite=Strict`, and
    has `Max-Age=120`. Its path is the prefix from the request plus
    `/v1/realtime`, so it is `/v1/realtime` with no prefix and never `/`. It
-   is `Secure` over HTTPS. `Secure` comes from `uiCookieScope`, the same
-   code that `issueUISession` uses.
+   is `Secure` over HTTPS. `Secure` comes from `uiSessionCookieFor`, the
+   same code that the session cookie uses.
    - The session cookie still takes its prefix from the `Referer`. The
      server issues it only without the hook. A change to it changes the
      no-hook path.
@@ -395,8 +425,19 @@ three ways:
    or an upstream app.
 
 After a hook allows a request with `CredentialUIToken`, the middleware also
-removes `Authorization` from the handler's copy. Captures already redact
-`Authorization` and `Cookie`.
+removes `Authorization` from the handler's copy. It does this after the
+grant hooks run. Captures already redact `Authorization` and `Cookie`.
+
+Since v284 a peer hop removes `Authorization` and `X-API-Key`, but not for
+a peer with `enablePassthroughAuth: true`. A local model server gets the
+client's `Authorization` unless the model sets `disablePassthroughAuth`. So
+the removal of the token stays in the middleware.
+
+With the hook, the session probe does not read the session cookie. It never
+sends `X-Llama-Swap-Session` and never renews a cookie. The UI then shows no
+sign-out button, and it never renews a session. `DELETE /api/ui/session`
+works as it does without the hook. It expires a cookie that the server
+ignores. No session ends a stream, because no request carries a session.
 
 Only `Cookie` and the token's `Authorization` are removed. The login proxy
 adds identity headers, such as `Remote-User`, `Cf-Access-Jwt-Assertion` or
@@ -415,8 +456,40 @@ proxy, so it must not get `operator` from fake browser headers.
 
 Without `tailcat.admin`, the Tailcat listener passes only the model routes,
 `/health` and the model lists. A keyless request with fake browser headers
-gets `operator` only, so the model routes answer 403. It cannot reach the
-token route. All listeners keep one hook chain.
+gets `operator`, so the model routes answer 403. It cannot reach the token
+route. All listeners keep one hook chain. A grant hook changes this. For
+example, a `tailcatNode` grant hook that gives `inference` opens the model
+routes to such a request. See "Grant hooks" below.
+
+## Grant hooks
+
+Grant hooks also run for `CredentialUI` and `CredentialUIToken` requests.
+They add their grants to the UI's requests and to tokens, as they do for
+any request that the chain allows. llama-swap does not limit these grants.
+The person who writes a grant rule chooses who gets it.
+
+- A keyless request with fake browser headers counts as a UI request. It
+  gets the grants of each matching grant hook, as an `anonymous` request
+  does.
+- A `keyName(*)` condition matches a token, because its subject is
+  `ui-token-...`.
+- Behind a proxy, `sourceIP` sees the proxy's address.
+
+Tailcat example: this grant hook gives `inference` to every Tailcat client.
+
+```yaml
+grants:
+  - use: tailcatNode
+    settings:
+      nodes: ["*"]
+    grants: [inference, {model: small-model}]
+```
+
+With the `uiAuth` hook, a Tailcat client without a key sends fake browser
+headers. `uiAuth` allows it with `operator`, and the grant hook adds
+`inference` and the `model` grant. The client then reaches the model
+routes with no key and no token. Without `uiAuth`, the chain needs
+`anonymous` to let such a client in. The guide shows this example.
 
 ## UI changes
 
@@ -500,6 +573,16 @@ stream calls `streamFetch`, so `apiFetch` does not also start a check for
 each retry. Without the flag, a stream failure starts no new check, and a
 401 still starts one, as it does today.
 
+The model log view uses the same rule. `streamModelLog` in
+`ui/src/stores/modelLogs.ts` opens `/logs/stream/<model>` with
+`streamFetch`. Upstream's loop there retries a thrown request, a 5xx, a 408
+or a 429 with a wait of 1 to 5 seconds. While the flag is set, the first
+failed attempt of a burst starts one session check, and the next open
+stream ends the burst. A redirected or opaque response counts as a failed
+attempt, because the login proxy sent it. A 401 or a 403 stops the loop,
+as upstream does, so it starts its own check first. Without the flag,
+`streamFetch` works as `apiFetch` does, and the loop starts no check.
+
 Offline: a network drop or a laptop that wakes from sleep also makes
 requests throw. The session check then throws too, and a reload shows the
 browser's error page. So while the flag is set, a session check that throws
@@ -567,8 +650,9 @@ No call site changes.
    `recheckSession`, and `apiFetch` then throws the original error. An
    `AbortError` or a model route does not run it. For a model route, a
    thrown token request runs the check in `mintUIToken`. `streamFetch` is
-   `apiFetch` for the event streams. While the flag is set, it runs no
-   session check, because the stream runs one per failure burst.
+   `apiFetch` for the event streams and the model log view. While the flag
+   is set, it runs no session check, because the caller runs one per
+   failure burst.
 
 The token logic sits in one exported function, `mintUIToken(method, path)`.
 `apiFetch` and the realtime page both call it. It returns the token. If the
@@ -709,10 +793,14 @@ The `mode` setting leaves room for other ways to know the user:
 | A thrown token request starts a session check after `none` | The token route is a UI route, so a login proxy redirects it as it redirects other UI routes. The Playground and the realtime page reach the proxy first through this route. |
 | No reload for a thrown session check while the browser is offline | A reload while offline shows the browser's error page, and the UI is lost. The check runs again on the `online` event. The browser stays online for a blocked cross-origin redirect, so that case still reloads. |
 | One session check per event stream failure burst | The stream connects again every 1 to 5 seconds. One check per burst finds an ended login without one request per retry. |
+| The model log view keeps upstream's retry loop and adds the burst check to it | The loop already retries with its own waits, so no second retry logic is needed. The check runs in the loop's failure path, before the wait. The loop's failure count does not mark the burst, because a stream that opens and then breaks does not reset it. So a flag marks the burst, as in `serverEvents.ts`. The loop uses `streamFetch`, because `apiFetch` starts a check for each thrown retry. |
 | No reload for a login page sent as 200 | A 200 answer looks like success. The UI cannot tell it from a real answer without a check on every response. The token route is the exception, because its answer must hold a token. |
 | Cookie prefix from the token request | The `Referer` can be missing or cut by a referrer policy, and the old fallback dropped the prefix. The UI knows its prefix. A cookie at `/` goes with every request. |
 | Random token names | A counter shows how many tokens the server made. |
 | No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens exist to keep closed. |
+| `anonymous` must come after `uiAuth` | The first hook that allows a request wins. Before `uiAuth`, `anonymous` takes every keyless request, so the UI gets only its grants and the realtime token cookie is never read. After `uiAuth`, `anonymous` gets only the requests that `uiAuth` passes on. The admin chooses its grants. With `inference`, keyless clients reach the model routes, as the guide says. |
+| Grant hooks add grants to UI requests and tokens, and the docs say so | Grant hooks are the admin's own rules, and llama-swap runs them the same way for each request that the chain allows. A special rule for `uiAuth` adds a second way to read a grant hook. The person who writes a grant rule chooses who gets it. The guide shows the Tailcat example, so the admin sees the effect before writing the rule. |
+| UI requests and tokens get `allowHeaderFlag: no-capture` | Without the grant, the middleware removes the Incognito header, and Incognito has no effect. The flag only keeps a request out of the capture store. It gives no access. The hook gives no other flag, because the UI sends no other flag. |
 
 ## Fit with the maintainer's standard
 
@@ -746,12 +834,12 @@ decision:
 - `auth.UITokens(hooks)`: finds the `uiAuth` hook through the unexported
   `namedHook` wrapper. The token route uses it to make tokens and to read
   the mode. It is a new exported path into one hook's state.
-- `validateAuthHooks`: the "at most one `uiAuth`" rule and the "no
-  `allow` with `uiAuth`" rule.
+- `validateAuthHooks`: the "at most one `uiAuth`" rule, the "no
+  `allow` with `uiAuth`" rule and the "`anonymous` after `uiAuth`" rule.
 - The token route and the `X-Llama-Swap-UI-Auth` header on the session
   check.
 - The session cookie rule and the removal of `Authorization` and `Cookie`
-  in `runAuthChain` and `uiSessionAuthRequests`.
+  in `runAuthChain` and `uiSessions.authRequests`.
 - The Tailcat rule in configuration load.
 - `SameOriginUIRequest` in `internal/swaputil`.
 - The `auth_subject` metadata in `inflightTracker.Add`.
@@ -789,7 +877,10 @@ auth:
 
 `internal/auth`, `TestAuth_UIAuth...`:
 
-- A keyless same-origin request is allowed with `operator` only.
+- A keyless same-origin request is allowed with `operator` and
+  `allowHeaderFlag: no-capture` only. A token gets
+  `allowHeaderFlag: no-capture` too. Neither gets another header flag or
+  `skipCapture`.
 - A keyless cross-site request returns Pass. A keyless request with no
   browser headers returns Pass.
 - A token is allowed once. A second use, an expired token, a token with the
@@ -814,8 +905,12 @@ auth:
 `internal/config`:
 
 - `settings` decode and errors.
-- Two `uiAuth` hooks refused, and `uiAuth` with `allow` refused. Both also
-  across `-config-dir` files.
+- Two `uiAuth` hooks refused, `uiAuth` with `allow` refused, and
+  `anonymous` before `uiAuth` refused, with the index of the first such
+  `anonymous`. Each also across `-config-dir` files. `anonymous` after
+  `uiAuth` loads.
+- `-validate` fails for `anonymous` before `uiAuth` and passes for
+  `anonymous` after it (`TestRunValidate_UIAuthAfterAnonymous`).
 - `uiAuth` with `tailcat.admin: true` refused.
 - Schema cases in `TestConfig_SchemaChecksAuthHooks`.
 
@@ -857,6 +952,10 @@ auth:
 - A keyless same-origin request to a model route on a Tailcat listener
   without `admin` gets a 403. (The `tailcat.admin` refusal is tested in
   `internal/config`.)
+- A token request and a keyless same-origin request to
+  `/upstream/<model>/` keep `X-Llama-Swap-No-Capture` at the model server,
+  and `canSkipCaptures` is true. Without the hook, an `anonymous` request
+  with the same headers loses the header.
 - The in-flight entry of a token request has `auth_subject`. The entry of a
   key request has none.
 - `TestServer_RouteAccess` runs without the hook, where
@@ -913,8 +1012,18 @@ UI:
   and a redirect, each over several retries. A stream that opens and drops
   starts a new check. Without `none` mode, a thrown `fetch` or a 502 starts
   no check, and a 401 shows the key form.
+- In `modelLogsSession.test.ts`, after `none` mode, a burst of model log
+  failures starts one session check. The test covers a thrown `fetch`, a
+  502 and a redirect, each over several retries. After a stream opens, a
+  new failure starts a new check, also when the stream opened after
+  earlier failures and then breaks. A 401 starts one check and stops the
+  loop. A failed check reloads once. Without `none` mode, a thrown
+  `fetch`, a 502 or a redirect starts no check, and a 401 shows the key
+  form.
 - The loop guard stops a second reload within 30 seconds, also on a fresh
   page that sees `none` mode again.
+- A renewing session check that runs past its own 10-second deadline does
+  not reload, also on a page with a recent reload stamp.
 - A token response that is HTML, JSON without a token, or redirected takes
   the reload path and returns a 401 without throwing.
 - A 404 from the token route runs the session check and leaves `none` mode,
@@ -964,7 +1073,9 @@ request without a key gets a 401, and the token route returns 404. The one
 exception is the keyless `POST /api/ui/session`: upstream's sign-in check
 refuses a sign-in without a Bearer key with a 403 before the hook chain
 runs. No response carries `X-Llama-Swap-UI-Auth`. A list with `uiAuth` and
-`allow` fails `-validate` with `cannot be used with allow`.
+`allow` fails `-validate` with `cannot be used with allow`. A list with
+`anonymous` before `uiAuth` fails `-validate` with
+`must come after uiAuth`.
 
 ### Manual tests in a browser
 

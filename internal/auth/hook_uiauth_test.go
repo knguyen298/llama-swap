@@ -74,7 +74,9 @@ func TestAuth_UIAuthKeylessSameOrigin(t *testing.T) {
 	assert.False(t, id.Grants().Has(grant.Inference))
 	assert.False(t, id.Grants().Has(grant.Upstream))
 	assert.False(t, id.Grants().Has(grant.Model("m1")))
-	assert.False(t, id.Grants().Has(grant.Root))
+	assert.True(t, id.Grants().Has(grant.AllowHeaderFlag(FlagNoCapture)))
+	assert.False(t, id.Grants().Has(grant.AllowHeaderFlag("other")))
+	assert.False(t, id.Grants().Has(grant.SkipCapture))
 }
 
 func TestAuth_UIAuthKeylessNotSameOrigin(t *testing.T) {
@@ -124,6 +126,9 @@ func TestAuth_UIAuthTokenOnce(t *testing.T) {
 	assert.False(t, id.Grants().Has(grant.Model("m2")))
 	assert.False(t, id.Grants().Has(grant.Operator))
 	assert.False(t, id.Grants().Has(grant.Upstream))
+	assert.True(t, id.Grants().Has(grant.AllowHeaderFlag(FlagNoCapture)))
+	assert.False(t, id.Grants().Has(grant.AllowHeaderFlag("other")))
+	assert.False(t, id.Grants().Has(grant.SkipCapture))
 
 	d, _ = runHook(t, hooks[0], uiRequest(http.MethodPost, "/v1/chat/completions", bearer))
 	assert.Equal(t, Deny, d, "second use")
@@ -367,7 +372,7 @@ func TestAuth_UIAuthTokenAsBasicPassword(t *testing.T) {
 
 func TestAuth_UIAuthMintRefusesOtherGrants(t *testing.T) {
 	hooks, _ := uiAuthChain(t, noneMode())
-	for _, g := range []grant.Grant{grant.Operator, grant.Root} {
+	for _, g := range []grant.Grant{grant.Operator, grant.SkipCapture} {
 		_, err := UITokens(hooks).Mint(http.MethodGet, "/api/version", g)
 		assert.Error(t, err)
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/hw"
+	"github.com/mostlygeek/llama-swap/internal/lock"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/mcptools"
 	"github.com/mostlygeek/llama-swap/internal/mcptools/sourcecode"
@@ -41,6 +42,10 @@ type Server struct {
 	// it before anything else so a hook that fails to build leaves no side
 	// effects behind.
 	authHooks []auth.Hook
+	// grantHooks is built from cfg.Grants alongside authHooks.
+	grantHooks []auth.GrantHook
+	// uiSessions is the UI's browser session, from ui.session.
+	uiSessions *uiSessions
 
 	logs *logmon.Group
 
@@ -79,9 +84,8 @@ type Server struct {
 	profileMu     sync.RWMutex
 	activeProfile string
 
-	// pause rejects requests for local models while inference is paused. It
-	// is shared across the Server instances a hot config reload creates.
-	pause *PauseState
+	// locks says which local models may not serve requests.
+	locks *lock.Locks
 
 	local router.LocalRouter
 	peer  router.PeerRouter
@@ -267,12 +271,16 @@ type BuildInfo struct {
 // and shared across reloads, so its checkout is fetched once per process; nil
 // leaves the code__* tools out.
 //
-// pause is shared across reloads too, so a reload keeps inference paused; nil
-// starts a fresh, unpaused state.
-func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider, pause *PauseState) (*Server, error) {
+// New starts no models. Call StartPreload once this server is the only one
+// running, so a reload never has two servers loading models.
+func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs, code *sourcecode.Provider) (*Server, error) {
 	authHooks, err := auth.NewHooks(cfg.EffectiveAuth(), logs.ProxyLogs)
 	if err != nil {
 		return nil, fmt.Errorf("building auth hooks: %w", err)
+	}
+	grantHooks, err := auth.NewGrantHooks(cfg.Grants)
+	if err != nil {
+		return nil, fmt.Errorf("building grant hooks: %w", err)
 	}
 
 	var local router.LocalRouter
@@ -304,15 +312,15 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 		return nil, fmt.Errorf("store is required")
 	}
 
-	if pause == nil {
-		pause = NewPauseState()
-	}
-	local.SetStartGate(pause.startGate)
+	locks := lock.New(st.KeyValue())
+	local.SetStartGate(locks.Check)
 
 	shutdownCtx, shutdownFn := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:           cfg,
 		authHooks:     authHooks,
+		grantHooks:    grantHooks,
+		uiSessions:    newUISessions(cfg.UI.Session),
 		logs:          logs,
 		inflight:      newInflightTracker(),
 		metrics:       newMetricsMonitor(logs.ProxyLogs, cfg.MetricsMaxInMemory, cfg.CaptureBuffer, st),
@@ -321,7 +329,7 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 		hardware:      hardware,
 		reference:     refs,
 		activeProfile: cfg.Hooks.OnStartup.Profile,
-		pause:         pause,
+		locks:         locks,
 		local:         local,
 		peer:          peer,
 		shutdownCtx:   shutdownCtx,
@@ -354,7 +362,6 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 	s.tools = tools
 
 	s.routes()
-	s.startPreload()
 	return s, nil
 }
 
@@ -373,7 +380,7 @@ func (s *Server) localPeerHandler(w http.ResponseWriter, r *http.Request) {
 	// Configured voices are answered here, before route, so they need the
 	// grant route would check; a local model's ID is its own. Without it
 	// route answers the 403.
-	if auth.Has(r, grant.Model(data.ModelID)) && s.serveConfiguredVoices(w, r, data.ModelID) {
+	if canUseModel(r, data.ModelID) && s.serveConfiguredVoices(w, r, data.ModelID) {
 		return
 	}
 
@@ -381,11 +388,13 @@ func (s *Server) localPeerHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // route sends r to the local or peer router that serves modelID, if the
-// request was granted grant.Model for it. Every client request for a model
-// reaches a router through here, so this is the one place that check is
-// made; modelID must be final, with aliases, selectors and profiles applied.
-// Startup preload calls the local router directly: it is internal and has no
-// auth.Identity.
+// request was granted grant.Model for it and the model is not locked. Every
+// client request for a model reaches a router through here, so this is the one
+// place those checks are made; modelID must be final, with aliases, selectors
+// and profiles applied. The grant comes first, so a refused client learns
+// nothing about locks. The router's start gate covers a lock that lands after
+// the check. Startup preload calls the local router directly: it is internal
+// and has no auth.Identity.
 func (s *Server) route(w http.ResponseWriter, r *http.Request, modelID string) {
 	s.routeVia(w, r, modelID, s.serveLocal)
 }
@@ -394,6 +403,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, modelID string) {
 // reach the local router through serveLocalPassthrough.
 func (s *Server) routePassthrough(w http.ResponseWriter, r *http.Request, modelID string) {
 	s.routeVia(w, r, modelID, s.serveLocalPassthrough)
+}
+
+// serveLocal dispatches a request to the local router. Only routeVia may lead
+// here: it checks the grant and the lock.
+func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request) {
+	s.local.ServeHTTP(w, r)
 }
 
 func (s *Server) routeVia(w http.ResponseWriter, r *http.Request, modelID string, serveLocal http.HandlerFunc) {
@@ -409,7 +424,7 @@ func (s *Server) routeVia(w http.ResponseWriter, r *http.Request, modelID string
 			granted = config.PeerModelFQN(peerID, peerModel)
 		}
 	}
-	if !auth.Has(r, grant.Model(granted)) {
+	if !canUseModel(r, granted) {
 		s.logs.ProxyLogs.Infof("forbidden: %s %s: model %s not granted", r.Method, r.URL.Path, granted)
 		swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: model not allowed: "+granted)
 		return
@@ -417,6 +432,13 @@ func (s *Server) routeVia(w http.ResponseWriter, r *http.Request, modelID string
 
 	switch {
 	case local:
+		if err := s.locks.Check(modelID); err != nil {
+			if errors.Is(err, swaputil.ErrLocksUnreadable) {
+				s.logs.ProxyLogs.Errorf("refusing request for model %s: %v", modelID, err)
+			}
+			swaputil.SendError(w, r, err)
+			return
+		}
 		s.logs.ProxyLogs.Debugf("dispatch: using local process for model: %s", modelID)
 		serveLocal(w, r)
 	case peer:
@@ -485,7 +507,7 @@ func (s *Server) routes() {
 
 	mux := http.NewServeMux()
 	uiTokens := auth.UITokens(s.authHooks)
-	rt := newRouteTable(mux, runAuthChain(s.authHooks, uiTokens == nil, s.logs.ProxyLogs), s.logs.ProxyLogs)
+	rt := newRouteTable(mux, runAuthChain(s.authHooks, s.grantHooks, s.uiSessions, uiTokens == nil, s.logs.ProxyLogs), s.logs.ProxyLogs)
 	dispatch := http.HandlerFunc(s.localPeerHandler)
 
 	for _, path := range modelPostJSONRoutes {
@@ -523,7 +545,7 @@ func (s *Server) routes() {
 	})
 	rt.publicFunc("GET /ui/", s.handleUI)
 	rt.handleGuarded(uiSessionPath, grant.Operator, func(guard chain.Middleware) http.Handler {
-		return newUISessionHandler(guard, uiTokens)
+		return s.uiSessions.handler(guard, uiTokens)
 	})
 	// Like /api/mcp, the token route exists only when its feature is on.
 	if uiTokens != nil {
@@ -563,7 +585,9 @@ func (s *Server) routes() {
 	rt.handleFunc("POST /api/models/unload", grant.Operator, s.handleAPIUnloadAll)
 	rt.handleFunc("POST /api/models/unload/{model...}", grant.Operator, s.handleAPIUnloadModel)
 	rt.handleFunc("POST /api/models/pause", grant.Operator, s.handleAPIPause)
+	rt.handleFunc("POST /api/models/pause/{model...}", grant.Operator, s.handleAPIPause)
 	rt.handleFunc("POST /api/models/resume", grant.Operator, s.handleAPIResume)
+	rt.handleFunc("POST /api/models/resume/{model...}", grant.Operator, s.handleAPIResume)
 	rt.handleFunc("GET /api/profiles", grant.Operator, s.handleAPIProfiles)
 	rt.handleFunc("PUT /api/profiles/active", grant.Operator, s.handleAPIActiveProfile)
 	rt.handleFunc("POST /api/inflight/{id}/cancel", grant.Operator, s.handleAPICancelInflight)

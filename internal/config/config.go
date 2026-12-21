@@ -173,6 +173,7 @@ func (s *Store) CapturesPath() string {
 
 type UIConfig struct {
 	Activity UIActivityConfig `yaml:"activity" json:"activity"`
+	Session  UISessionConfig  `yaml:"session" json:"-"`
 }
 
 type UIActivityConfig struct {
@@ -275,6 +276,10 @@ type Config struct {
 	// Auth is the ordered chain of auth hooks; nil when not configured. It
 	// cannot be combined with RequiredAPIKeys. See EffectiveAuth.
 	Auth []AuthHook `yaml:"auth"`
+
+	// Grants adds grants to requests the auth chain allowed, by what is
+	// true of them. Every hook runs; each match adds its grants.
+	Grants []GrantHook `yaml:"grants,omitempty"`
 
 	// support remote peers, see issue #433, #296
 	Peers PeerDictionaryConfig `yaml:"peers"`

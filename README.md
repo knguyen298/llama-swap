@@ -55,6 +55,7 @@ Built in Go for performance and simplicity, llama-swap has zero dependencies and
   - `POST /api/models/unload/:model_id` - unload a specific model
   - `POST /api/models/pause` - unload all models and reject inference requests until resumed ([#1268](https://github.com/mostlygeek/llama-swap/issues/1268))
   - `POST /api/models/resume` - accept inference requests again
+  - `POST /api/models/pause/:model_id`, `POST /api/models/resume/:model_id` - pause or resume a specific model
   - `GET /api/profiles` - list configured profiles and the active selection
   - `PUT /api/profiles/active` - activate a profile or select none
   - `/logs` - remote log monitoring
@@ -108,7 +109,10 @@ llama-swap can be installed in multiple ways
 
 Two types of container images are built nightly for llama-swap:
 
-1. A unified container with llama-server, ik-llama-server, stable-diffusion.cpp, whisper.cpp, audio.cpp and llama-swap all built from source. Available for CUDA 12, CUDA 13 and Vulkan. This one is recommended for use.
+1. A unified container with llama-server, stable-diffusion.cpp, whisper.cpp,
+   audio.cpp and llama-swap all built from source. Available for CUDA 12, CUDA
+   13 and Vulkan. This one is recommended for use. `ik-llama-server` is
+   temporarily disabled.
 2. A legacy image, which is llama.cpp's own `llama-server` container with llama-swap copied in. It carries only what that base image ships, so no image generation, speech or ik-llama-server.
 
 #### Unified container (Recommended)

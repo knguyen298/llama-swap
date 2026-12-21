@@ -72,7 +72,9 @@ func checkRouteAccess(t *testing.T, cfg config.Config, uiAuth bool) {
 		"POST /api/models/unload":            operator,
 		"POST /api/models/unload/{model...}": operator,
 		"POST /api/models/pause":             operator,
+		"POST /api/models/pause/{model...}":  operator,
 		"POST /api/models/resume":            operator,
+		"POST /api/models/resume/{model...}": operator,
 		"GET /api/profiles":                  operator,
 		"PUT /api/profiles/active":           operator,
 		"POST /api/inflight/{id}/cancel":     operator,
@@ -164,7 +166,7 @@ func TestServer_RouteGrants(t *testing.T) {
 		{"ui sign-in without operator", []grant.Grant{grant.Inference, grant.Model("**")}, signIn, http.StatusForbidden, "operator not granted"},
 		{"ui sign-in with operator", []grant.Grant{grant.Operator}, signIn, http.StatusNoContent, ""},
 		{"upstream without upstream", []grant.Grant{grant.Inference, grant.Model("**")}, get("/upstream/m1/"), http.StatusForbidden, "upstream not granted"},
-		{"root reaches operator pages", []grant.Grant{grant.Root}, get("/running"), http.StatusOK, ""},
+		{"full access reaches operator pages", grant.FullAccess, get("/running"), http.StatusOK, ""},
 		{"public route needs nothing", nil, get("/health"), http.StatusOK, ""},
 	}
 	for _, c := range cases {
@@ -222,7 +224,7 @@ selectors:
 	assert.Equal(t, []string{"a", "alias-a", "remote/x"},
 		list(grant.Inference, grant.Model("a"), grant.Model("remote/x")))
 	assert.Equal(t, []string{"b", "sel-b"}, list(grant.Inference, grant.Model("b")))
-	assert.Equal(t, []string{"a", "alias-a", "b", "remote/x", "remote/y", "sel-b"}, list(grant.Root))
+	assert.Equal(t, []string{"a", "alias-a", "b", "remote/x", "remote/y", "sel-b"}, list(grant.FullAccess...))
 	assert.Empty(t, list(grant.Inference))
 }
 

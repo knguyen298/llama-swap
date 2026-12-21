@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"gopkg.in/yaml.v3"
 )
 
@@ -13,10 +14,11 @@ import (
 type AuthHookName string
 
 const (
-	AuthHookAllow    AuthHookName = "allow"
-	AuthHookAPIKeys  AuthHookName = "apiKeys"
-	AuthHookAuthFile AuthHookName = "authFile"
-	AuthHookUIAuth   AuthHookName = "uiAuth"
+	AuthHookAllow     AuthHookName = "allow"
+	AuthHookAnonymous AuthHookName = "anonymous"
+	AuthHookAPIKeys   AuthHookName = "apiKeys"
+	AuthHookAuthFile  AuthHookName = "authFile"
+	AuthHookUIAuth    AuthHookName = "uiAuth"
 )
 
 // AuthHookSettings is one auth hook's settings. The concrete type depends on
@@ -36,10 +38,11 @@ type AuthHook struct {
 // A nil constructor means the hook takes no settings. Adding a hook type
 // means adding a line here and a matching constructor in internal/auth.
 var authHookSettings = map[AuthHookName]func() AuthHookSettings{
-	AuthHookAllow:    nil,
-	AuthHookAPIKeys:  func() AuthHookSettings { return &AuthAPIKeysSettings{} },
-	AuthHookAuthFile: func() AuthHookSettings { return &AuthAuthFileSettings{} },
-	AuthHookUIAuth:   func() AuthHookSettings { return &AuthUIAuthSettings{} },
+	AuthHookAllow:     nil,
+	AuthHookAnonymous: func() AuthHookSettings { return &AuthAnonymousSettings{} },
+	AuthHookAPIKeys:   func() AuthHookSettings { return &AuthAPIKeysSettings{} },
+	AuthHookAuthFile:  func() AuthHookSettings { return &AuthAuthFileSettings{} },
+	AuthHookUIAuth:    func() AuthHookSettings { return &AuthUIAuthSettings{} },
 }
 
 // AuthHookNames lists the known auth hooks, sorted.
@@ -51,6 +54,15 @@ func AuthHookNames() []AuthHookName {
 	slices.Sort(names)
 	return names
 }
+
+// AuthAnonymousSettings are the settings of the anonymous hook, which lets
+// in requests that send no credential. Grants is what they may do; with none,
+// only grant hooks can give them anything.
+type AuthAnonymousSettings struct {
+	Grants grant.List `yaml:"grants,omitempty"`
+}
+
+func (s *AuthAnonymousSettings) Validate() error { return nil }
 
 // AuthAPIKeysSettings are the settings of the apiKeys hook.
 type AuthAPIKeysSettings struct {
@@ -230,7 +242,7 @@ func validateAuthHooks(hooks []AuthHook, tailcat *TailcatConfig) error {
 	if len(hooks) == 0 {
 		return fmt.Errorf("auth: must list at least one hook")
 	}
-	uiAuth := -1
+	uiAuth, anonymousFirst := -1, -1
 	for i, h := range hooks {
 		newSettings, known := authHookSettings[h.Use]
 		if !known {
@@ -256,6 +268,14 @@ func validateAuthHooks(hooks []AuthHook, tailcat *TailcatConfig) error {
 			}
 			uiAuth = i
 		}
+		if h.Use == AuthHookAnonymous && uiAuth < 0 && anonymousFirst < 0 {
+			anonymousFirst = i
+		}
+	}
+	// anonymous allows every keyless request, so before uiAuth it takes the
+	// UI's requests and the realtime token cookie is never read.
+	if uiAuth >= 0 && anonymousFirst >= 0 {
+		return fmt.Errorf("auth[%d] (anonymous): must come after uiAuth; before it, anonymous takes every keyless request, the web UI's too", anonymousFirst)
 	}
 	// allow would let keyless model requests in, which the uiAuth tokens
 	// exist to keep out.

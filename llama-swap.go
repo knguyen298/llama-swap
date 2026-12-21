@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/docs"
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/docagent"
 	"github.com/mostlygeek/llama-swap/internal/event"
@@ -143,12 +144,18 @@ func listenURL(scheme, addr string) string {
 
 // runValidate loads the configuration from the given sources and prints a
 // short human-readable result to out. It returns 0 when the config loads
-// without error and 1 otherwise. It does not start the server, detect
+// without error and 1 otherwise. It also builds the auth hooks, as startup
+// does, since a hook such as authFile reads its own file and stops startup
+// when that file is missing or invalid. It does not start the server, detect
 // hardware, or open a listener.
 func runValidate(configPath, configDir string, out io.Writer) int {
 	cfg, err := config.LoadConfigSources(configPath, configDir)
 	if err != nil {
 		fmt.Fprintf(out, "config validation failed: %v\n", err)
+		return 1
+	}
+	if _, err := auth.NewHooks(cfg.EffectiveAuth(), nil); err != nil {
+		fmt.Fprintf(out, "config validation failed: building auth hooks: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(out, "config is valid: %d model(s), %d peer(s)\n", len(cfg.Models), len(cfg.Peers))
@@ -288,10 +295,6 @@ func main() {
 		Ref:    sourcecode.RefForVersion(version),
 	})
 
-	// Shared the same way, so a config reload while inference is paused
-	// keeps it paused (issue #1268).
-	pauseState := server.NewPauseState()
-
 	initialStorePaths := configStorePaths(cfg)
 	initialStore, err := openStore(initialStorePaths)
 	if err != nil {
@@ -299,12 +302,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, pauseState)
+	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode)
 	if err != nil {
 		slog.Error("failed to create server", "error", err)
 		initialStore.Close()
 		os.Exit(1)
 	}
+	initialSrv.StartPreload()
 
 	// activeSrv is swapped atomically during hot reload.
 	var activeMu sync.RWMutex
@@ -407,7 +411,7 @@ func main() {
 			}
 		}
 
-		newSrv, err := server.New(newCfg, logs, perfMon, newStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode, pauseState)
+		newSrv, err := server.New(newCfg, logs, perfMon, newStore, buildInfo, hardwareSnapshot, referenceDocs, sourceCode)
 		if err != nil {
 			proxyLog.Warnf("failed to build new server during reload: %v", err)
 			if storeChanged {
@@ -443,6 +447,7 @@ func main() {
 				proxyLog.Warnf("error closing old store during reload: %v", err)
 			}
 		}
+		newSrv.StartPreload()
 
 		// Notify UI after a short delay so it can refresh model state.
 		time.AfterFunc(3*time.Second, func() {

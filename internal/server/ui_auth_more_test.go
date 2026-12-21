@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,42 +105,52 @@ func TestServer_UITokenConfigReload(t *testing.T) {
 
 // A token request that goes on to a real peer arrives there without the
 // token and without cookies. Identity headers from the login proxy pass, as
-// in upstream.
+// in upstream. A peer with enablePassthroughAuth gets the client's
+// Authorization, so only the auth middleware keeps the token from it.
 func TestServer_UITokenThroughPeer(t *testing.T) {
-	got := make(chan http.Header, 1)
-	peerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got <- r.Header.Clone()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"choices":[]}`)
-	}))
-	t.Cleanup(peerServer.Close)
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enablePassthroughAuth %v", passthrough), func(t *testing.T) {
+			got := make(chan http.Header, 1)
+			peerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got <- r.Header.Clone()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"choices":[]}`)
+			}))
+			t.Cleanup(peerServer.Close)
 
-	yaml := strings.Replace(uiAuthTestConfig, "http://gpu.example", peerServer.URL, 1)
-	cfg, err := config.LoadConfigFromReader(strings.NewReader(yaml))
-	require.NoError(t, err)
-	peer, err := router.NewPeer(cfg, logmon.NewWriter(io.Discard))
-	require.NoError(t, err)
-	s := newTestServerWithConfig(cfg, newStubRouter([]string{"m1"}, "local"), peer)
-	t.Cleanup(func() { s.store.Close() })
+			peerConfig := "proxy: " + peerServer.URL
+			if passthrough {
+				peerConfig += "\n    enablePassthroughAuth: true"
+			}
+			yaml := strings.Replace(uiAuthTestConfig, "proxy: http://gpu.example", peerConfig, 1)
+			cfg, err := config.LoadConfigFromReader(strings.NewReader(yaml))
+			require.NoError(t, err)
+			require.Equal(t, passthrough, cfg.Peers["gpu"].EnablePassthroughAuth)
+			peer, err := router.NewPeer(cfg, logmon.NewWriter(io.Discard))
+			require.NoError(t, err)
+			s := newTestServerWithConfig(cfg, newStubRouter([]string{"m1"}, "local"), peer)
+			t.Cleanup(func() { s.store.Close() })
 
-	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
-	w := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"gpu/qwen"}`,
-		headers: map[string]string{"Authorization": "Bearer " + token, "Remote-User": "alice", "Origin": "http://swap.test"},
-		cookies: []*http.Cookie{{Name: "authelia_session", Value: "proxy-login"}, {Name: auth.UITokenCookie, Value: "x"}},
-	}.serve(s)
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
+			w := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: `{"model":"gpu/qwen"}`,
+				headers: map[string]string{"Authorization": "Bearer " + token, "Remote-User": "alice", "Origin": "http://swap.test"},
+				cookies: []*http.Cookie{{Name: "authelia_session", Value: "proxy-login"}, {Name: auth.UITokenCookie, Value: "x"}},
+			}.serve(s)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
-	var h http.Header
-	select {
-	case h = <-got:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the peer got no request")
+			var h http.Header
+			select {
+			case h = <-got:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the peer got no request")
+			}
+			assert.Empty(t, h.Values("Authorization"))
+			assert.Empty(t, h.Values("X-Api-Key"))
+			assert.Empty(t, h.Values("Cookie"))
+			assert.Empty(t, h.Values("Origin"), "the peer hop removes browser headers")
+			assert.Equal(t, "alice", h.Get("Remote-User"))
+		})
 	}
-	assert.Empty(t, h.Values("Authorization"))
-	assert.Empty(t, h.Values("X-Api-Key"))
-	assert.Empty(t, h.Values("Cookie"))
-	assert.Empty(t, h.Values("Origin"), "the peer hop removes browser headers")
-	assert.Equal(t, "alice", h.Get("Remote-User"))
 }
 
 // The realtime token cookie over a real WebSocket handshake: one cookie opens
@@ -242,4 +253,54 @@ func TestServer_UITokenLoadModelWithSlash(t *testing.T) {
 
 	w = requestToken(s, http.MethodGet, "/upstream/org/m2/v1/")
 	assert.Equal(t, http.StatusForbidden, w.Code, "a deeper path of a model with a slash")
+}
+
+func TestServer_UIAuthIncognito(t *testing.T) {
+	type seen struct {
+		header      string
+		skipCapture bool
+	}
+	serve := func(t *testing.T, yaml string, req func(s *Server) uiReq) seen {
+		t.Helper()
+		s, local, _ := uiAuthServer(t, yaml)
+		var got *seen
+		local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
+			got = &seen{r.Header.Get("X-Llama-Swap-No-Capture"), canSkipCaptures(r)}
+			w.WriteHeader(http.StatusOK)
+		}
+		q := req(s)
+		q.headers["X-Llama-Swap-No-Capture"] = "true"
+		w := q.serve(s)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.NotNil(t, got)
+		return *got
+	}
+	sameOrigin := func() map[string]string {
+		return map[string]string{"Sec-Fetch-Site": "same-origin", "Referer": "http://swap.test/ui/"}
+	}
+
+	t.Run("token request", func(t *testing.T) {
+		got := serve(t, uiAuthTestConfig, func(s *Server) uiReq {
+			token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
+			return uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer(token)}
+		})
+		assert.Equal(t, seen{"true", true}, got)
+	})
+
+	t.Run("keyless UI request", func(t *testing.T) {
+		yaml := strings.Replace(uiAuthTestConfig, "      mode: none\n", "      mode: none\n      upstreamApps: true\n", 1)
+		got := serve(t, yaml, func(*Server) uiReq {
+			return uiReq{method: http.MethodGet, path: "/upstream/m1/", headers: sameOrigin()}
+		})
+		assert.Equal(t, seen{"true", true}, got)
+	})
+
+	t.Run("without the hook", func(t *testing.T) {
+		yaml := strings.Replace(uiAuthTestConfig, "  - use: uiAuth\n    settings:\n      mode: none\n",
+			"  - use: anonymous\n    settings:\n      grants: [inference, {model: \"**\"}]\n", 1)
+		got := serve(t, yaml, func(*Server) uiReq {
+			return uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: sameOrigin()}
+		})
+		assert.Equal(t, seen{"", false}, got)
+	})
 }

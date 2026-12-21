@@ -26,6 +26,10 @@ const (
 	uiTokenLimit = 256
 )
 
+// uiNoCapture lets the UI's Incognito setting keep its requests out of the
+// capture store. It is the only header flag that the hook gives.
+var uiNoCapture = grant.AllowHeaderFlag(FlagNoCapture)
+
 // ErrUITokensFull means that the table holds uiTokenLimit open tokens.
 var ErrUITokensFull = errors.New("too many open UI tokens")
 
@@ -112,6 +116,7 @@ func (h *hookUIAuth) Auth(r *http.Request, id *Identity) (Decision, error) {
 	}
 	id.SetCredential(CredentialUI)
 	id.Grants().Set(grant.Operator)
+	id.Grants().Set(uiNoCapture)
 	if h.upstreamApps {
 		id.Grants().Set(grant.Upstream)
 		h.setModels(id)
@@ -128,6 +133,7 @@ func (h *hookUIAuth) allowToken(r *http.Request, id *Identity, tok uiToken) Deci
 	id.SetCredential(CredentialUIToken)
 	id.SetSubject(tok.name)
 	id.Grants().Set(tok.access)
+	id.Grants().Set(uiNoCapture)
 	h.setModels(id)
 	return Allow
 }

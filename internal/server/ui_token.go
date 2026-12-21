@@ -92,14 +92,13 @@ func (s *Server) newUITokenHandler(tokens *auth.UITokenTable, mux *http.ServeMux
 
 		ttl := int(auth.UITokenTTL.Seconds())
 		if body.Method == http.MethodGet && escaped == "/v1/realtime" {
-			_, secure := uiCookieScope(r)
 			http.SetCookie(w, &http.Cookie{
 				Name:     auth.UITokenCookie,
 				Value:    tok.Value,
 				Path:     body.Prefix + "/v1/realtime",
 				MaxAge:   ttl,
 				HttpOnly: true,
-				Secure:   secure,
+				Secure:   uiSessionCookieFor(r).Secure,
 				SameSite: http.SameSiteStrictMode,
 			})
 		}

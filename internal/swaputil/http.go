@@ -44,6 +44,8 @@ var (
 	ErrNoPeerModelFound  = fmt.Errorf("peer model not found")
 	ErrNoLocalModelFound = fmt.Errorf("local model not found")
 	ErrInferencePaused   = fmt.Errorf("all inference is paused")
+	ErrModelPaused       = fmt.Errorf("model inference is paused")
+	ErrLocksUnreadable   = fmt.Errorf("inference locks could not be read")
 )
 
 // IsWebSocketUpgrade reports whether r contains a valid websocket protocol
@@ -194,6 +196,11 @@ func SendError(w http.ResponseWriter, r *http.Request, err error) {
 		SendResponse(w, r, http.StatusNotFound, "no router for requested model")
 	case errors.Is(err, ErrInferencePaused):
 		SendResponse(w, r, http.StatusServiceUnavailable, ErrInferencePaused.Error())
+	case errors.Is(err, ErrModelPaused):
+		SendResponse(w, r, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, ErrLocksUnreadable):
+		// The cause is a store error, which is not for the client.
+		SendResponse(w, r, http.StatusServiceUnavailable, ErrLocksUnreadable.Error())
 	default:
 		SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("unspecific error: %v", err))
 	}
@@ -632,6 +639,14 @@ const (
 	KeySourceBearer           // Authorization: Bearer
 	KeySourceHeader           // x-api-key
 )
+
+// StripAuthHeaders deletes the request headers ExtractAPIKey reads a client
+// credential from, so a proxied request does not hand the client's key to an
+// upstream.
+func StripAuthHeaders(h http.Header) {
+	h.Del("Authorization")
+	h.Del("X-Api-Key")
+}
 
 // ExtractAPIKey pulls a candidate API key from the request, preferring Basic,
 // then Bearer, then x-api-key.

@@ -4,7 +4,7 @@
   import { KeyRound, Loader2, ShieldAlert } from "@lucide/svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
-  import { acceptSession, checkSession, isAuthRejection, loginRequired, proxyLogin, signIn } from "$lib/uiAuth";
+  import { acceptSession, checkSession, isAuthRejection, loginRequired, proxyLogin, renewOnActivity, signIn, signedIn } from "$lib/uiAuth";
   import { appTitle, connectionState, initSystemThemeListener, isDarkMode, themeName } from "../stores/theme";
 
   let { children }: { children: Snippet } = $props();
@@ -19,7 +19,7 @@
     checking = true;
     unavailable = false;
     try {
-      const response = await checkSession();
+      const response = await checkSession(true);
       // In none mode a failed check reloads the page or shows the proxy
       // message, never the key form.
       if (get(proxyLogin) !== "") return;
@@ -85,6 +85,11 @@
   function openSignIn(dialog: HTMLDialogElement) {
     dialog.showModal();
   }
+
+  // Using the UI keeps its browser session alive; see renewOnActivity.
+  $effect(() => {
+    if (opened && $signedIn && !$loginRequired) return renewOnActivity();
+  });
 
   onMount(() => {
     void check();

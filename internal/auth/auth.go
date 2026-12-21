@@ -69,10 +69,11 @@ type authorizer interface {
 // into the type it registers for the same name, so a mismatch is a bug in
 // these two tables, which TestAuth_ConstructorsMatchConfig guards.
 var constructors = map[config.AuthHookName]func(config.AuthHookSettings, Logger) (authorizer, error){
-	config.AuthHookAllow:    newHookAllow,
-	config.AuthHookAPIKeys:  newHookAPIKeys,
-	config.AuthHookAuthFile: newHookAuthFile,
-	config.AuthHookUIAuth:   newHookUIAuth,
+	config.AuthHookAllow:     newHookAllow,
+	config.AuthHookAnonymous: newHookAnonymous,
+	config.AuthHookAPIKeys:   newHookAPIKeys,
+	config.AuthHookAuthFile:  newHookAuthFile,
+	config.AuthHookUIAuth:    newHookUIAuth,
 }
 
 // NewHooks builds the chain from a validated config, typically
