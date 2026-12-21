@@ -758,6 +758,23 @@ describe("expired proxy login in none mode", () => {
     expect(get(proxyLogin)).toBe("stuck");
   });
 
+  it("ignores a renewal that runs past its own deadline on a page that reloaded moments ago", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      storage.set(reloadStampKey, String(Date.now() - 1_000));
+      fetchMock.mockImplementationOnce((_, init) => new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }));
+      const check = expect(checkSession(true)).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(SESSION_REQUEST_TIMEOUT_MS);
+      await check;
+      expect(reload).not.toHaveBeenCalled();
+      expect(get(proxyLogin)).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps upstream behavior without the hook", async () => {
     fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await expect(checkSession()).rejects.toThrow(TypeError);
