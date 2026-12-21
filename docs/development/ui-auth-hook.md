@@ -459,18 +459,37 @@ Without `tailcat.admin`, the Tailcat listener passes only the model routes,
 gets `operator`, so the model routes answer 403. It cannot reach the token
 route. All listeners keep one hook chain. A grant hook changes this. For
 example, a `tailcatNode` grant hook that gives `inference` opens the model
-routes to such a request (see "Open points from v285").
+routes to such a request. See "Grant hooks" below.
 
-## Open points from v285
+## Grant hooks
 
-These upstream features meet the hook in ways that this design does not
-settle yet. The text gives the current behavior.
+Grant hooks also run for `CredentialUI` and `CredentialUIToken` requests.
+They add their grants to the UI's requests and to tokens, as they do for
+any request that the chain allows. llama-swap does not limit these grants.
+The person who writes a grant rule chooses who gets it.
 
-- Grant hooks: they also run for `CredentialUI` and `CredentialUIToken`
-  requests. A keyless request with fake browser headers then gets the
-  grants of each matching grant hook, as an `anonymous` request does. A
-  `keyName(*)` condition matches a token, because its subject is
-  `ui-token-...`. Behind a proxy, `sourceIP` sees the proxy's address.
+- A keyless request with fake browser headers counts as a UI request. It
+  gets the grants of each matching grant hook, as an `anonymous` request
+  does.
+- A `keyName(*)` condition matches a token, because its subject is
+  `ui-token-...`.
+- Behind a proxy, `sourceIP` sees the proxy's address.
+
+Tailcat example: this grant hook gives `inference` to every Tailcat client.
+
+```yaml
+grants:
+  - use: tailcatNode
+    settings:
+      nodes: ["*"]
+    grants: [inference, {model: small-model}]
+```
+
+With the `uiAuth` hook, a Tailcat client without a key sends fake browser
+headers. `uiAuth` allows it with `operator`, and the grant hook adds
+`inference` and the `model` grant. The client then reaches the model
+routes with no key and no token. Without `uiAuth`, the chain needs
+`anonymous` to let such a client in. The guide shows this example.
 
 ## UI changes
 
@@ -780,6 +799,7 @@ The `mode` setting leaves room for other ways to know the user:
 | Random token names | A counter shows how many tokens the server made. |
 | No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens exist to keep closed. |
 | `anonymous` must come after `uiAuth` | The first hook that allows a request wins. Before `uiAuth`, `anonymous` takes every keyless request, so the UI gets only its grants and the realtime token cookie is never read. After `uiAuth`, `anonymous` gets only the requests that `uiAuth` passes on. The admin chooses its grants. With `inference`, keyless clients reach the model routes, as the guide says. |
+| Grant hooks add grants to UI requests and tokens, and the docs say so | Grant hooks are the admin's own rules, and llama-swap runs them the same way for each request that the chain allows. A special rule for `uiAuth` adds a second way to read a grant hook. The person who writes a grant rule chooses who gets it. The guide shows the Tailcat example, so the admin sees the effect before writing the rule. |
 | UI requests and tokens get `allowHeaderFlag: no-capture` | Without the grant, the middleware removes the Incognito header, and Incognito has no effect. The flag only keeps a request out of the capture store. It gives no access. The hook gives no other flag, because the UI sends no other flag. |
 
 ## Fit with the maintainer's standard

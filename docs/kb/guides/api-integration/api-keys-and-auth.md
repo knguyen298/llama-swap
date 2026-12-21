@@ -475,6 +475,33 @@ auth:
       grants: [inference, {model: small-model}]
 ```
 
+### Grant hooks and the web UI
+
+[Grant hooks](#extra-grants-by-request-grants) also add grants to the web
+UI's requests and tokens. llama-swap does not limit these grants. The
+person who writes a grant rule chooses who gets it.
+
+- A request with fake browser headers counts as a web UI request, so it
+  gets the same grants.
+- A `keyName(*)` condition matches a token, because each token has a name.
+- Behind the proxy, `sourceIP` sees the proxy's address.
+
+For example, this hook gives `inference` to every Tailcat client:
+
+```yaml
+grants:
+  - use: tailcatNode
+    settings:
+      nodes: ["*"]
+    grants: [inference, {model: small-model}]
+```
+
+With `uiAuth`, a Tailcat client without a key can send fake browser
+headers. `uiAuth` lets it in with `operator`, and the hook adds
+`inference`. The client then uses `small-model` with no key and no token.
+Without `uiAuth`, the client needs a key or an `anonymous` hook. If only
+some clients need the grant, list their node keys in `nodes`.
+
 ### Proxy setup
 
 llama-swap cannot check these rules. You must make sure that:
@@ -538,10 +565,8 @@ http:
 - With `-config-dir`, two files that each add a `uiAuth` hook fail with
   `only one uiAuth hook is allowed`. A file with `uiAuth` and another with
   `allow` fail with `cannot be used with allow`.
-- **A keyless request gets more than `operator`.** Grant hooks also add
-  grants to the web UI's requests and tokens. A request with fake browser
-  headers counts as a web UI request, so it gets them too. A
-  `keyName(*)` condition matches a token, because each token has a name.
+- **A keyless request gets more than `operator`.** A grant hook matches
+  it. See [Grant hooks and the web UI](#grant-hooks-and-the-web-ui).
 - **`auth[0] (anonymous): must come after uiAuth`.** Before `uiAuth`,
   `anonymous` takes every request without a key, the web UI's too. Move
   `anonymous` below `uiAuth`. The schema cannot check this order, so only
