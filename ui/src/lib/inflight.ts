@@ -1,4 +1,4 @@
-import type { InflightJob } from "./types";
+import type { InflightJob, InflightRequestEntry } from "./types";
 
 export function requestHeader(
   headers: Record<string, string> | undefined,
@@ -10,6 +10,16 @@ export function requestHeader(
     if (key.toLowerCase() === wanted) return value;
   }
   return "";
+}
+
+// The server sets this client entry only on a request that a uiAuth token
+// opened; see inflightUIClient in internal/server/inflight.go.
+const uiClient = "llama-swap UI";
+
+/** The User Agent column's text: the UI's label on a token request, else the header. */
+export function inflightUserAgent(request: Pick<InflightRequestEntry, "metadata" | "req_headers">): string {
+  if (request.metadata?.client === uiClient) return uiClient;
+  return requestHeader(request.req_headers, "User-Agent");
 }
 
 export function sessionID(

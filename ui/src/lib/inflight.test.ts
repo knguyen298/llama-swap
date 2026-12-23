@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { cancelLabel, formatBytes, jobStatus, liveElapsedMs, requestHeader, sessionID } from "./inflight";
+import {
+  cancelLabel, formatBytes, inflightUserAgent, jobStatus, liveElapsedMs, requestHeader, sessionID,
+} from "./inflight";
 
 describe("inflight helpers", () => {
   it("looks up headers case-insensitively", () => {
@@ -9,6 +11,20 @@ describe("inflight helpers", () => {
   it("uses configured session header precedence", () => {
     const headers = { "X-Litellm-Session-Id": "second", "X-Session-Id": "first" };
     expect(sessionID(headers, ["x-session-id", "x-litellm-session-id"])).toBe("first");
+  });
+
+  it("labels a token request as the UI in place of its user agent", () => {
+    const req_headers = { "User-Agent": "Mozilla/5.0" };
+    expect(inflightUserAgent({ req_headers, metadata: { client: "llama-swap UI" } })).toBe("llama-swap UI");
+  });
+
+  it.each([
+    ["no metadata", undefined],
+    ["other metadata", { selector: "fast" }],
+    ["another client", { client: "my-app" }],
+  ])("shows the user agent of a request with %s", (_, metadata) => {
+    expect(inflightUserAgent({ req_headers: { "user-agent": "curl/8.0" }, metadata })).toBe("curl/8.0");
+    expect(inflightUserAgent({ req_headers: {}, metadata })).toBe("");
   });
 
   it("formats byte counts", () => {

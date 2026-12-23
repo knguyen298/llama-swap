@@ -50,7 +50,7 @@
   import { buildActivityMarkdown, formatDrafted, formatPerRound } from "../lib/activityExport";
   import { elementToPngBlob } from "../lib/tableImage";
   import { formatDuration, formatSpeed, formatRelativeTime } from "../lib/format";
-  import { cancelLabel, formatBytes, jobStatus, liveElapsedMs, requestHeader, sessionID } from "../lib/inflight";
+  import { cancelLabel, formatBytes, inflightUserAgent, jobStatus, liveElapsedMs, sessionID } from "../lib/inflight";
   import { mergeColumnVisibility } from "../lib/columnPrefs";
 
   interface Props {
@@ -210,8 +210,7 @@
       { id: "identity", label: "Address", defaultVisible: true },
       { id: "user_agent", label: "User Agent", defaultVisible: true },
       { id: "session_id", label: "Session ID", defaultVisible: true },
-      { id: "bytes_received", label: "Bytes Received", defaultVisible: true },
-      { id: "meta", label: "Meta", defaultVisible: true }
+      { id: "bytes_received", label: "Bytes Received", defaultVisible: true }
     );
     return cols;
   }
@@ -941,15 +940,13 @@
                   {:else if columnId === "identity"}
                     <MiddleEllipsis value={request.remote_ip} tailLength={8} className="max-w-[12rem] font-mono text-xs" />
                   {:else if columnId === "user_agent"}
-                    {@const userAgent = requestHeader(request.req_headers, "User-Agent")}
+                    {@const userAgent = inflightUserAgent(request)}
                     <MiddleEllipsis value={userAgent} tailLength={18} className="max-w-[20rem] text-xs" />
                   {:else if columnId === "session_id"}
                     {@const session = sessionID(request.req_headers, $uiConfig.activity.session_id)}
                     <MiddleEllipsis value={session} tailLength={8} className="max-w-[14rem] font-mono text-xs" />
                   {:else if columnId === "bytes_received"}
                     <span class="font-mono text-xs tabular-nums">{formatBytes(request.resp_bytes)}</span>
-                  {:else if columnId === "meta"}
-                    <MetaCell metadata={request.metadata} />
                   {/if}
                 </Table.Cell>
               {/each}

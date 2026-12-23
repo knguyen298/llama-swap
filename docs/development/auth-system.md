@@ -342,8 +342,8 @@ reasons. This section is the map of the code.
     sets the cookie only for `GET /v1/realtime`, with the path `prefix`
     plus `/v1/realtime`, and `Secure` from `uiSessionCookieFor`.
   - `inflightTracker.Add` adds the metadata entry
-    `client: llama-swap UI` to a `CredentialUIToken` request. The Meta
-    column of the in-flight table shows it in a tooltip.
+    `client: llama-swap UI` to a `CredentialUIToken` request. The User
+    Agent column of the in-flight table then shows `llama-swap UI`.
   - `validateAuthHooks` applies the order rules. `uiAuth` comes below
     every hook except `anonymous`. `anonymous` comes below `uiAuth`. The
     list holds at most one `uiAuth`, and not together with `allow` or
