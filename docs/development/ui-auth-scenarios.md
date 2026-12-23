@@ -498,6 +498,25 @@ entry `client: llama-swap UI` to a token request. `inflightUserAgent` in
 column of the in-flight table. The token route writes one debug log line
 for each token, such as `ui token made for POST /v1/chat/completions`.
 
+### Video jobs
+
+The Videos tab of the Playground sends several requests for one video. Each
+request gets its own token through `apiFetch`.
+
+| Request from the Videos tab | Code | Token |
+|---|---|---|
+| `POST /v1/videos` | `handleVideoCreate` in `internal/server/videos.go` | One for the create request |
+| `GET /v1/videos/<id>`, every 2 seconds | `handleVideoJob` | A new one for each status request |
+| `GET /v1/videos/<id>/content` | `handleVideoJob` | One for the download |
+| `DELETE /v1/videos/<id>` | `handleVideoJob` | One for the delete request |
+
+`handleVideoJob` finds the model of the job and compares it with the
+`models` patterns, as for every model request. llama-swap also asks the
+model server for the status of the job itself. It uses the key headers of
+the create request for this. A create request with a token has no
+`Authorization` at that point, so the token does not reach the model server.
+`/v1/videos` does not support peer models and answers 404 for them.
+
 ### Header flags
 
 A UI page request and a token request hold `allowHeaderFlag: no-capture`

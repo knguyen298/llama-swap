@@ -234,7 +234,7 @@ func TestServer_UITokenRealtimeWebSocket(t *testing.T) {
 // loadModel keeps "/" in a model ID as a path separator, so a Load token for
 // such a model must open /upstream/<part>/<part>/.
 func TestServer_UITokenLoadModelWithSlash(t *testing.T) {
-	yaml := withConfig(t, "  m1:\n", "  org/m2:\n    proxy: http://localhost:3\n  m1:\n")
+	yaml := withConfig(t, "  m1:\n", "  org/m2:\n    cmd: llama-server\n    proxy: http://localhost:3\n  m1:\n")
 	cfg, err := config.LoadConfigFromReader(strings.NewReader(yaml))
 	require.NoError(t, err)
 	local := newStubRouter([]string{"m1", "my model", "org/m2"}, "local")

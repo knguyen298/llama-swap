@@ -18,8 +18,10 @@ import (
 const uiAuthTestConfig = `
 models:
   m1:
+    cmd: llama-server
     proxy: http://localhost:1
   "my model":
+    cmd: llama-server
     proxy: http://localhost:2
 peers:
   gpu:
@@ -257,6 +259,10 @@ func TestServer_UITokenRoute(t *testing.T) {
 		{http.MethodGet, "/sdapi/v1/loras"},
 		{http.MethodGet, "/v1/models"},
 		{http.MethodGet, "/v1/realtime"},
+		{http.MethodPost, "/v1/videos"},
+		{http.MethodGet, "/v1/videos/job-1"},
+		{http.MethodGet, "/v1/videos/job-1/content"},
+		{http.MethodDelete, "/v1/videos/job-1"},
 		{http.MethodGet, "/upstream/m1/"},
 		{http.MethodGet, "/upstream/my%20model/"},
 	}
