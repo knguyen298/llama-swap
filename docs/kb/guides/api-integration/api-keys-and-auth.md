@@ -575,6 +575,11 @@ http:
   than the removal of a mount prefix, makes every token fail with `401`.
 - **The proxy changes `Host`.** Browsers without fetch metadata then fail
   the same-origin test, and the web UI gets `401`.
+- **A local model whose `proxy` is another llama-swap with `uiAuth`.** A
+  local model gets the browser headers of the web UI's requests. The second
+  llama-swap then treats them as requests from its own web UI. They get
+  `operator` there, and Playground requests get `403`. Add that server
+  under `peers`, because llama-swap removes the browser headers for a peer.
 - **`auth[1] (apiKeys): must come before uiAuth`.** A key hook is below
   `uiAuth`. Move every key hook above `uiAuth`. With `-config-dir`, a file
   with a key hook that sorts after the file with `uiAuth` fails the same

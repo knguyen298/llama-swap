@@ -271,7 +271,8 @@ header flag table. `FlagNoCapture` is checked, with the `SkipCapture` grant, by
 ## The uiAuth hook
 
 The fork adds this hook. `ui-auth-hook.md` gives the full design and the
-reasons. This section is the map of the code.
+reasons. `ui-auth-scenarios.md` shows the result of each kind of request.
+This section is the map of the code.
 
 - `hook_uiauth.go` judges one credential per request, in this order:
   1. `readableKey` reads the key as `swaputil.ExtractAPIKeyWithSource`

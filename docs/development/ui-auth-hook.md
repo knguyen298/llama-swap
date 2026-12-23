@@ -1277,6 +1277,11 @@ The `mode` key leaves room for other ways to know the user:
 - llama-swap sends the `X-Llama-Swap-UI` header on to peers. A peer that is
   itself llama-swap therefore answers a refused request with the same
   challenge, and its 401 also gets the refused-token text.
+- A local model server gets the browser headers of a UI request. If the
+  `proxy` of a local model is another llama-swap with `uiAuth`, that server
+  treats the request as one from its own UI page. The request then gets
+  `operator` there.
+  The peer hop removes these headers, so a peer does not do this.
 - An upstream change to `anonymous` changes `uiAuth` with no fork change.
   `TestAuth_UIAuthPageMatchesAnonymous` cannot show such a change, because
   both sides of the test run the same code. The fork must read upstream
