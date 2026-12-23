@@ -90,11 +90,11 @@ func (s *Server) newUITokenHandler(tokens *auth.UITokenTable, mux *http.ServeMux
 		s.logs.ProxyLogs.Debugf("ui token made for %s %s", body.Method, escaped)
 
 		ttl := int(auth.UITokenTTL.Seconds())
-		if body.Method == http.MethodGet && escaped == "/v1/realtime" {
+		if body.Method == http.MethodGet && escaped == auth.UIRealtimePath {
 			http.SetCookie(w, &http.Cookie{
 				Name:     auth.UITokenCookie,
 				Value:    tok,
-				Path:     body.Prefix + "/v1/realtime",
+				Path:     body.Prefix + auth.UIRealtimePath,
 				MaxAge:   ttl,
 				HttpOnly: true,
 				Secure:   uiSessionCookieFor(r).Secure,

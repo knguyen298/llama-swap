@@ -23,6 +23,8 @@ const (
 	// UITokenCookie carries a token on the realtime WebSocket, where a
 	// browser cannot set a header.
 	UITokenCookie = "llama-swap-ui-token"
+	// UIRealtimePath is the only route where that cookie is a credential.
+	UIRealtimePath = "/v1/realtime"
 
 	uiTokenLimit = 256
 )
@@ -106,12 +108,14 @@ func (h *hookUIAuth) Auth(r *http.Request, id *Identity) (Decision, error) {
 	// another site on the same domain planted, is not a credential. An open
 	// token is spent before the origin check, so a cross-site request
 	// cannot leave it for a second try.
-	for _, c := range r.CookiesNamed(UITokenCookie) {
-		if tok, ok := h.take(c.Value); ok {
-			if !swaputil.SameOriginUIRequest(r) {
-				return Deny, nil
+	if r.URL.Path == UIRealtimePath {
+		for _, c := range r.CookiesNamed(UITokenCookie) {
+			if tok, ok := h.take(c.Value); ok {
+				if !swaputil.SameOriginUIRequest(r) {
+					return Deny, nil
+				}
+				return h.allowToken(r, id, tok), nil
 			}
-			return h.allowToken(r, id, tok), nil
 		}
 	}
 

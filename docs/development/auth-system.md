@@ -279,8 +279,9 @@ reasons. This section is the map of the code.
      the key is a Bearer value and an open token, the token step decides.
      An `X-API-Key` beside the token is ignored. Every other readable key
      gets `Deny`, and the next hook runs.
-  2. A `llama-swap-ui-token` cookie that holds an open token goes to the
-     token step. Any other cookie value is ignored. If the request fails
+  2. On `/v1/realtime`, a `llama-swap-ui-token` cookie that holds an open
+     token goes to the token step. Any other cookie value is ignored, and
+     so is the cookie on every other route. If the request fails
      `swaputil.SameOriginUIRequest`, the token is spent and the request
      gets `Deny`.
   3. A keyless request that fails the same-origin test gets `Pass`.
@@ -294,7 +295,7 @@ reasons. This section is the map of the code.
      `uiAuth` sets `CredentialUI`.
 - The token step takes the token out of the table first. So a request
   spends an open token that it sends as a Bearer value, or in the cookie
-  with no readable key. The UI sends a token only in these two ways. The
+  on `/v1/realtime` with no readable key. The UI sends a token only in these two ways. The
   step allows the request for a token that is not expired and that matches
   the method and `URL.EscapedPath()` of the request. Otherwise it returns
   `Deny`.

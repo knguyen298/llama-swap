@@ -31,7 +31,7 @@ upstream llama-swap does.
 | Keyless request | A request with no readable key. |
 | Request from the UI page | A keyless request that passes the same-origin test. The same-origin test is `swaputil.SameOriginUIRequest`. |
 | Token | A one-use value from `POST /api/ui/token`. It opens one model request. |
-| Present a token | Send a token as the `Authorization: Bearer` value, or in the realtime token cookie on a keyless request. The UI sends a token only in these two ways, so the hook looks for a token only there. |
+| Present a token | Send a token as the `Authorization: Bearer` value, or in the token cookie of a keyless `/v1/realtime` request. The UI uses only these two ways. The hook looks for a token only there. |
 | Open token | A token that the server made, that is not expired, and that no request presented. |
 | Session probe | One `GET /api/ui/session` request from the UI. The UI sends it at startup and after some failed requests. |
 | Mode header | The `X-Llama-Swap-UI-Auth` response header. It tells the UI that a `uiAuth` hook is in the configuration. |
@@ -381,12 +381,14 @@ func (h *hookUIAuth) Auth(r *http.Request, id *Identity) (Decision, error) {
 		}
 		return Deny, nil
 	}
-	for _, c := range r.CookiesNamed(UITokenCookie) {
-		if tok, ok := h.take(c.Value); ok {
-			if !swaputil.SameOriginUIRequest(r) {
-				return Deny, nil
+	if r.URL.Path == UIRealtimePath {
+		for _, c := range r.CookiesNamed(UITokenCookie) {
+			if tok, ok := h.take(c.Value); ok {
+				if !swaputil.SameOriginUIRequest(r) {
+					return Deny, nil
+				}
+				return h.allowToken(r, id, tok), nil
 			}
-			return h.allowToken(r, id, tok), nil
 		}
 	}
 	if !swaputil.SameOriginUIRequest(r) {
@@ -442,12 +444,14 @@ a request with a Bearer token.
 The token cookie `llama-swap-ui-token` is a credential only while it holds
 an open token. The hook ignores any other value in that cookie. A spent
 cookie, or a cookie that another site on the same domain planted, changes
-nothing. Only the realtime WebSocket uses the cookie.
+nothing. Only the realtime WebSocket uses the cookie, so the hook reads it
+only on the path `/v1/realtime` (`UIRealtimePath`). On every other route,
+the cookie has no effect and its token stays open.
 
-For a request with no readable key and an open token in the cookie, `take`
-removes the token first. Then the same-origin test runs. A request from
-the UI page goes to the token step. A request that fails the test gets
-`Deny`, so the answer is a 401. The token is gone in both cases.
+For a realtime request with no readable key and an open token in the
+cookie, `take` removes the token first. Then the same-origin test runs. A
+request from the UI page goes to the token step. A request that fails the
+test gets `Deny`, so the answer is a 401. The token is gone in both cases.
 
 ### Step 4: the same-origin test
 
@@ -620,9 +624,11 @@ A token is bound to one method and one path:
 - Any request that presents an open token uses it up. `take` deletes the
   token before the token step checks it. A request on the wrong path, with
   the wrong method or from another site therefore spends the token too.
-- If a request sends a token as a Basic password, in `X-API-Key`, or in
-  the cookie beside a readable key, the token stays open. The UI never
-  sends a token in these ways, so the hook does not look for one there.
+- If a request sends a token as a Basic password or in `X-API-Key`, the
+  token stays open. The same is true for a token in the cookie beside a
+  readable key, or in the cookie on a route other than `/v1/realtime`. The
+  UI never sends a token in these ways, so the hook does not look for one
+  there.
 - A token expires 120 seconds after the server makes it. The auth step runs
   before the model handler, so a slow model load does not count.
 - A token has no prefix and no other mark. It looks like any random key.
@@ -1185,7 +1191,7 @@ existing interfaces and users can choose to use them or not.
 | A readable key that is not an open token gets `Deny` | A wrong key is an error, and the safe answer is a refusal. |
 | An open Bearer token decides, and the hook ignores an `X-API-Key` beside it | The UI sends only the token. A header that a proxy or an extension adds does not stop the Playground. The key hooks read `Authorization` first too. |
 | Any request that presents an open token uses it up | `take` deletes the token before the check. One rule covers every token, and a token never gets a second try. |
-| The hook looks for a token only in a Bearer value, or in the realtime cookie of a keyless request | The UI sends a token only in these two ways. |
+| Two places for a token: a Bearer value, or the cookie of a keyless `/v1/realtime` request | The UI sends a token only in these two ways. |
 | `uiAuth` ignores headers with no readable key for requests from the UI page | A login proxy can add such a header. |
 | `uiAuth` below every key hook | An ordered rulebase reads from the most specific rule to the broadest. The user's own key hooks judge the keys that the user defines. The rule changes no result. |
 | `anonymous` below `uiAuth` | Above `uiAuth`, `anonymous` takes every keyless request. The UI then gets only its grants, and `uiAuth` never reads the realtime token cookie. Below `uiAuth`, `anonymous` gets only the requests that `uiAuth` passes on. |
@@ -1314,6 +1320,8 @@ The `mode` key leaves room for other ways to know the user:
   path and then on the right path gets `Deny` both times.
 - A token cookie on a cross-site request gets `Deny`, and the token is
   gone.
+- A token cookie on a route other than `/v1/realtime` is ignored, and the
+  token stays open.
 - A token cookie that holds no open token is ignored. A request from the UI
   page with it is allowed, and a token in `Authorization` with it is
   allowed.

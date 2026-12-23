@@ -429,6 +429,18 @@ func TestAuth_UIAuthTokenCookie(t *testing.T) {
 		assert.Equal(t, CredentialUIToken, id.Credential())
 	})
 
+	t.Run("the cookie is ignored on every other route", func(t *testing.T) {
+		hooks, ui, h := uiAuthChain(t, noneMode())
+		tok := mustMint(t, hooks, http.MethodPost, "/v1/chat/completions", grant.Inference)
+		r := uiRequest(http.MethodPost, "/v1/chat/completions", sameOrigin)
+		r.AddCookie(&http.Cookie{Name: UITokenCookie, Value: tok})
+		d, id := runHook(t, ui, r)
+		assert.Equal(t, Allow, d)
+		assert.Equal(t, CredentialUI, id.Credential())
+		assert.False(t, id.Grants().Has(grant.Inference))
+		assert.Len(t, h.tokens, 1, "the token stays open")
+	})
+
 	t.Run("the cookie is ignored next to a token in Authorization", func(t *testing.T) {
 		hooks, ui, h := uiAuthChain(t, noneMode())
 		cookieTok := mustMint(t, hooks, http.MethodGet, "/v1/realtime", grant.Inference)
