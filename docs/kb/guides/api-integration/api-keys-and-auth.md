@@ -436,7 +436,9 @@ What changes with the hook:
 - The Playground, the Help page and the Load button get a one-use token
   from `POST /api/ui/token` for each model request. A token works once,
   expires after 120 seconds and can use the models in `models`. Each
-  request that sends a token uses it up, also a request that fails.
+  request that sends a token as its `Bearer` value uses it up, also a
+  request that fails. The realtime page sends its token in a cookie, with
+  the same result.
 - A request without a key that does not come from the UI's own page gets a
   `401`. A request without a key from the UI's own page to a model route,
   without a token, gets a `403`.
@@ -598,8 +600,10 @@ http:
   answer `401`.
 - **`llama-swap refused this request. A proxy can cause this if it retries requests or adds key headers.`**
   When llama-swap refuses a token and the login is still good, the
-  Playground or the Help page shows this message. Look for one of the
-  proxy causes above.
+  Playground or the Help page shows this message. Look for a proxy that
+  sends a request again, rewrites the path or adds a key. If a model
+  server answers `401` itself, the page shows the error text of that
+  server.
 - **`Could not reach the UI after logging in. Your proxy may be misconfigured.`**
   The UI reloaded less than 30 seconds ago and still gets a login page or a
   `401` from `/api/ui/session`. Make sure that the proxy sends `/api/` to

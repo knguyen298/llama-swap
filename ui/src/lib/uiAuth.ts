@@ -189,6 +189,11 @@ async function fetchWithToken(path: string, init?: RequestInit): Promise<{ respo
   return { response: await fetchUI(path, { ...init, headers }), usedToken: true };
 }
 
+// The WWW-Authenticate value of llama-swap's own 401 to a request with the
+// X-Llama-Swap-UI header; see runAuthChain in internal/server/auth.go. A
+// model server's or a peer's 401 passes through with the header it has.
+const ownChallenge = 'Bearer realm="llama-swap"';
+
 /**
  * The text of the 401 that apiFetch returns when llama-swap refused a token
  * and the session check passed. The server's own answer is left out.
@@ -266,10 +271,11 @@ async function fetchAndCheck(path: string, init: RequestInit | undefined, checkE
   if (proxyChecks && typeof window !== "undefined" && revision === sessionRevision &&
     (isAuthRejection(response) || proxyAnswered) && get(proxyLoginState) === "") {
     const session = await recheckSession(init?.signal);
-    // The login is fine, so the token itself was refused. A proxy that
-    // sends a request twice spends the token on the first copy.
-    if (usedToken && response.status === 401 && session?.ok && authMode === "none" &&
-      get(proxyLoginState) === "") {
+    // The login is fine and the 401 is llama-swap's own, so the token itself
+    // was refused. A proxy that sends a request twice spends the token on the
+    // first copy.
+    if (usedToken && response.status === 401 && response.headers.get("WWW-Authenticate") === ownChallenge &&
+      session?.ok && authMode === "none" && get(proxyLoginState) === "") {
       await response.body?.cancel();
       return tokenRefused();
     }

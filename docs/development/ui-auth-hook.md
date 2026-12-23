@@ -31,6 +31,7 @@ upstream llama-swap does.
 | Keyless request | A request with no readable key. |
 | Request from the UI page | A keyless request that passes the same-origin test. The same-origin test is `swaputil.SameOriginUIRequest`. |
 | Token | A one-use value from `POST /api/ui/token`. It opens one model request. |
+| Present a token | Send a token as the `Authorization: Bearer` value, or in the realtime token cookie on a keyless request. The UI sends a token only in these two ways, so the hook looks for a token only there. |
 | Open token | A token that the server made, that is not expired, and that no request presented. |
 | Session probe | One `GET /api/ui/session` request from the UI. The UI sends it at startup and after some failed requests. |
 | Mode header | The `X-Llama-Swap-UI-Auth` response header. It tells the UI that a `uiAuth` hook is in the configuration. |
@@ -619,6 +620,9 @@ A token is bound to one method and one path:
 - Any request that presents an open token uses it up. `take` deletes the
   token before the token step checks it. A request on the wrong path, with
   the wrong method or from another site therefore spends the token too.
+- If a request sends a token as a Basic password, in `X-API-Key`, or in
+  the cookie beside a readable key, the token stays open. The UI never
+  sends a token in these ways, so the hook does not look for one there.
 - A token expires 120 seconds after the server makes it. The auth step runs
   before the model handler, so a slow model load does not count.
 - A token has no prefix and no other mark. It looks like any random key.
@@ -818,14 +822,22 @@ changes.
 7. If a request with a token still gets a 401, the session probe runs
    first. If the probe fails, the reload path runs, as "Expired proxy
    login" describes. If the probe answers 2xx with the mode header, the
-   login is good, so llama-swap refused the token itself. `apiFetch` then
-   returns a new 401 response with the refused-token text below. The text
-   holds no token details. `apiFetch` drops the server's own answer. The
-   Playground and the Help page show the text of a failed
-   response in their error, for example
-   `Chat API error: 401 - llama-swap refused this request. ...`. A probe
-   that throws or gets a 5xx keeps the server's answer. So does a 403, and
-   a failure of the token route.
+   login is good. `apiFetch` then reads the `WWW-Authenticate` header of
+   the 401. With exactly `Bearer realm="llama-swap"`, llama-swap refused
+   the token itself. The UI sets the `X-Llama-Swap-UI` header on every
+   request, and `runAuthChain` answers a refused request with that header
+   with this challenge. `apiFetch` drops this answer and returns a new 401
+   response with the refused-token text below. The text holds no token
+   details.
+8. A 401 with another challenge, or with none, comes from a model server,
+   a peer or the login proxy. `apiFetch` returns that response with its
+   body unread. A probe that throws or gets a 5xx also keeps the server's
+   answer. So does a 403, and a failure of the token route.
+
+The Playground and the Help page show the text of a failed response in
+their error, for example
+`Chat API error: 401 - llama-swap refused this request. ...`. For the 401
+of a model server, they show the text of that server.
 
 The refused-token text:
 
@@ -909,7 +921,7 @@ while the page reloads, or the message.
 
 | Failure while the flag is set | Result |
 |---|---|
-| A 401 or 403 from any route | `apiFetch` starts a session probe, as it does without the hook. For a model route, the token retry runs first. A 401 for a token after a good probe gets the refused-token text. |
+| A 401 or 403 from any route | `apiFetch` starts a session probe, as it does without the hook. For a model route, the token retry runs first. After a good probe, a 401 for a token with the challenge of llama-swap gets the refused-token text. |
 | An opaque or redirected response from a UI route | A session probe |
 | A thrown request to a UI route | A session probe. The caller gets the original error. |
 | A thrown token request in `mintUIToken` | A session probe. `mintUIToken` then throws the original error. |
@@ -1072,7 +1084,7 @@ The `auth` list is `apiKeys` with `sk-good`, then `uiAuth`.
 | Header step (`withoutKeyHeaders`) | Gives the anonymous code a copy of the request without key headers. | none | The anonymous code passes every request with a key header. A login proxy can add its own header, and the UI must keep working. |
 | Same-origin test (`swaputil.SameOriginUIRequest`) | Accepts only requests from the UI's own page. | The session cookie test of upstream | Another web page in a browser cannot fake `Sec-Fetch-Site`. |
 | One-use tokens | Let one Playground, Help or Load request reach one model route. | none | The browser sends these requests to the model routes itself. A grant for the UI page lets any client with fake browser headers reach the models. A token comes only from the token route, which needs the login. |
-| Token limits | One use, any use spends, 120 seconds, one method and path, 256 open tokens at most. | none | A leaked token is worth one request at most. The limit on open tokens stops a client in a loop from filling memory. |
+| Token limits | One use, any request that presents the token spends it, 120 seconds, one method and path, 256 open tokens at most. | none | A leaked token is worth one request at most. The limit on open tokens stops a client in a loop from filling memory. |
 | Constant-time lookup (`take`) | Compares the token digest with every open token. | The digest practice of `authFile`, `crypto/subtle` | Upstream's rule for secret comparison. |
 | Token route (`ui_token.go`) | Makes tokens with `POST /api/ui/token`. | `routeTable`, `mux.Handler`, `swaputil.FindModelInPath` | A hook cannot add a route or write a response. |
 | `canMintUIToken` (`authgrants.go`) | Answers whether a request can make a token. | The `can...` pattern | Upstream asks each access question through a `can...` function. |
@@ -1085,7 +1097,7 @@ The `auth` list is `apiKeys` with `sk-good`, then `uiAuth`.
 | Order rules (`validateAuthHooks`) | Refuse `uiAuth` above a key hook, `anonymous` above `uiAuth`, and `uiAuth` with `allow` or `tailcat.admin`. | The structure of `validateAuthHooks` | The list reads from the most specific hook to the broadest. Above `uiAuth`, `anonymous` takes the UI's requests. `allow` opens the model routes that the tokens keep closed. |
 | `models` parsing (`Validate`) | Parses each pattern at configuration load. | `grant.Parse` | Upstream reports each error that needs no I/O at configuration load. |
 | In-flight label (`inflight.go`, `inflight.ts`) | Adds `client: llama-swap UI` to the metadata of a token request. The User Agent column of the in-flight table then shows `llama-swap UI`. | `inflightTracker.Add`, `requestHeader` | The admin sees which requests the UI opened with a token. A token request has no subject to show. |
-| Refused-token text (`uiAuth.ts`) | Replaces a 401 for a token with a short text after a good session probe. | `apiFetch`, `recheckSession` | The user sees why the Playground or the Help page failed, with no token details. |
+| Refused-token text (`uiAuth.ts`) | Replaces the 401 of llama-swap for a token with a short text after a good session probe. Every other 401 stays as it is. | `apiFetch`, `recheckSession` | The user sees why the Playground or the Help page failed, with no token details. |
 | UI tokens (`uiAuth.ts`) | The Playground, Help and the Load button get a token before each model request. | `apiFetch` | The model routes need a token with `uiAuth`. |
 | Proxy logout reload | Reloads the page after a request shows that the proxy login ended. | `checkSession` | A browser blocks a login redirect to another domain on a background request. Only a page load reaches the login page. |
 | Loop guard and stuck message | Stops a second reload within 30 seconds and shows a message. | none | A failure that is not a logout must not cause a reload loop. |
@@ -1173,13 +1185,14 @@ existing interfaces and users can choose to use them or not.
 | A readable key that is not an open token gets `Deny` | A wrong key is an error, and the safe answer is a refusal. |
 | An open Bearer token decides, and the hook ignores an `X-API-Key` beside it | The UI sends only the token. A header that a proxy or an extension adds does not stop the Playground. The key hooks read `Authorization` first too. |
 | Any request that presents an open token uses it up | `take` deletes the token before the check. One rule covers every token, and a token never gets a second try. |
+| The hook looks for a token only in a Bearer value, or in the realtime cookie of a keyless request | The UI sends a token only in these two ways. |
 | `uiAuth` ignores headers with no readable key for requests from the UI page | A login proxy can add such a header. |
 | `uiAuth` below every key hook | An ordered rulebase reads from the most specific rule to the broadest. The user's own key hooks judge the keys that the user defines. The rule changes no result. |
 | `anonymous` below `uiAuth` | Above `uiAuth`, `anonymous` takes every keyless request. The UI then gets only its grants, and `uiAuth` never reads the realtime token cookie. Below `uiAuth`, `anonymous` gets only the requests that `uiAuth` passes on. |
 | No `allow` with `uiAuth` | `allow` opens the model routes to keyless requests, which the tokens keep closed. |
 | Token in `Authorization`, with no prefix | It travels as any API key does, and captures already redact the header. A prefix gives an attacker a way to tell tokens from keys. The cost: a proxy that logs users in with HTTP Basic does not work. |
 | Only a token cookie with an open token is a credential | A spent cookie, or one that another site on the same domain planted, cannot lock the UI out. |
-| The cookie lookup before the same-origin test | A cross-site request that presents an open token uses it up and gets a 401. Any use spends a token, whatever the origin. |
+| The cookie lookup before the same-origin test | A cross-site request that presents an open token uses it up and gets a 401. The origin of the request makes no difference. |
 | Exact path binding | A Load token cannot open other upstream paths. |
 | No encryption of the token | The token holds no secret. It is a random value that the server looks up. Upstream's session cookie holds a real API key, so it needs encryption. |
 | One use and 120 seconds | One use limits a stolen token to one request. The expiry covers a browser queue. The UI retries once. |
@@ -1190,6 +1203,7 @@ existing interfaces and users can choose to use them or not.
 | Empty subject for tokens | A `keyName(*)` rule must not give its grants to tokens. |
 | No token names | The debug log line needs only the method and the path. The in-flight list shows `llama-swap UI`. |
 | A short text for a refused token after a good session probe | The user sees a cause in place of a bare 401. The text names the proxy causes and holds no token details. |
+| The refused-token text only for the challenge `Bearer realm="llama-swap"` | A 401 of a model server or a peer has another cause, and its own text names it. llama-swap sends this challenge with every 401 to a UI request. |
 | Cookie only for the realtime WebSocket | Browsers cannot set headers on a WebSocket. One cookie name for all requests breaks parallel requests. The cookie also needs the same-origin test, because `SameSite=Strict` admits other origins on the same site. |
 | Cookie path from the prefix in the token request | The `Referer` can be missing or cut by a referrer policy. The UI knows its prefix. A cookie at `/` goes with every request. |
 | Session cookie off with the hook | A stale cookie from an earlier sign-in turns the hook off. |
@@ -1232,7 +1246,7 @@ The `mode` key leaves room for other ways to know the user:
 | `auth[N] (anonymous): must come after uiAuth` | An `anonymous` hook is above `uiAuth`. Move it below. |
 | Anyone gets `operator` | llama-swap is reachable without the proxy. |
 | The UI gets 401 on every request | The proxy adds a readable key, such as Basic, or the proxy changes `Host`. |
-| The Playground shows `llama-swap refused this request. A proxy can cause this if it retries requests or adds key headers.` | llama-swap refused a token, and the login is good. One of the next three causes applies. |
+| The Playground shows `llama-swap refused this request. A proxy can cause this if it retries requests or adds key headers.` | llama-swap refused a token, and the login is good. One of the next two causes applies, or a peer that is itself llama-swap refused the request. |
 | The Playground fails, and the proxy log shows a retry | The proxy sent the request again after llama-swap received it. The first copy used up the token, so the second copy got a 401. |
 | Every Playground request fails | The proxy rewrites the path. A token works only for the path that the UI asked for. |
 | The UI pages work, but the Playground fails | The proxy logs users in with HTTP Basic and removes the header after the login. The token replaces the Basic login in `Authorization`, so the proxy refuses the model requests. |
@@ -1254,6 +1268,9 @@ The `mode` key leaves room for other ways to know the user:
 - No record links a request to the token that opened it. The in-flight
   list shows `llama-swap UI`, and the debug log line of the token route
   shows the method and the path.
+- llama-swap sends the `X-Llama-Swap-UI` header on to peers. A peer that is
+  itself llama-swap therefore answers a refused request with the same
+  challenge, and its 401 also gets the refused-token text.
 - An upstream change to `anonymous` changes `uiAuth` with no fork change.
   `TestAuth_UIAuthPageMatchesAnonymous` cannot show such a change, because
   both sides of the test run the same code. The fork must read upstream
@@ -1293,8 +1310,8 @@ The `mode` key leaves room for other ways to know the user:
   headers get `Pass`, and the anonymous code does not run.
 - A token is allowed once. A second use, an expired token, a token with the
   wrong method and a token on the wrong path get `Deny`.
-- Any use spends the token. A token on the wrong path and then on the right
-  path gets `Deny` both times.
+- Any request that presents an open token spends it. A token on the wrong
+  path and then on the right path gets `Deny` both times.
 - A token cookie on a cross-site request gets `Deny`, and the token is
   gone.
 - A token cookie that holds no open token is ignored. A request from the UI
@@ -1407,14 +1424,19 @@ UI:
   path with a query string.
 - `apiFetch` retries once on 401 before `recheckSession`, and not for a
   body that the UI cannot send twice.
-- After a token gets a 401 twice, the session probe runs first. If the
-  probe answers 204 with the mode header, `apiFetch` returns a 401 with the
-  refused-token text as body and status text, with no token details. The
-  Playground chat call throws `Chat API error: 401 - ` and that text. If
-  the probe gets a 401, the page reloads and the server's answer stays. If
-  the probe throws, gets a 502 or has no mode header, the server's answer
-  stays. A 403 from the model route and a 401 from the token route keep
-  their answers.
+- After a token gets a 401 with the challenge of llama-swap twice, the
+  session probe runs first. If the probe answers 204 with the mode header,
+  `apiFetch` returns a 401 with the refused-token text as body and status
+  text. The answer holds no token details. The Playground chat call throws
+  `Chat API error: 401 - ` and that text. If the probe gets a 401, the
+  page reloads and the server's answer stays. If the probe throws, gets a
+  502 or has no mode header, the server's answer stays. A 403 from the
+  model route and a 401 from the token route keep their answers.
+- If the 401 has another challenge, `apiFetch` returns that 401 after a
+  good probe, with its body unread. The cases are no challenge, another
+  `realm` value, `Basic realm="llama-swap"` and a longer challenge. The
+  Playground chat call throws `Chat API error: 401 - ` and the text of the
+  model server.
 - The User Agent text of an in-flight request with the metadata
   `client: llama-swap UI` is `llama-swap UI`. With another `client` value,
   with other metadata or with none, it is the `User-Agent` header.

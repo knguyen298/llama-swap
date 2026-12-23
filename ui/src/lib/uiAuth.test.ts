@@ -927,15 +927,22 @@ describe("a 401 without the mode header", () => {
 });
 
 describe("a refused token while the session is fine", () => {
+  function refusal(text: string, challenge: string | null): Response {
+    return new Response(text, { status: 401, headers: challenge === null ? {} : { "WWW-Authenticate": challenge } });
+  }
+
   // Two token requests that each get a 401, and the session check after them.
-  function refusedTwice(session: Response | Error) {
+  // Returns the second 401.
+  function refusedTwice(session: Response | Error, challenge: string | null = 'Bearer realm="llama-swap"'): Response {
+    const last = refusal("refused tok-2", challenge);
     fetchMock
       .mockResolvedValueOnce(tokenResponse("tok-1"))
-      .mockResolvedValueOnce(new Response("refused tok-1", { status: 401 }))
+      .mockResolvedValueOnce(refusal("refused tok-1", challenge))
       .mockResolvedValueOnce(tokenResponse("tok-2"))
-      .mockResolvedValueOnce(new Response("refused tok-2", { status: 401 }));
+      .mockResolvedValueOnce(last);
     if (session instanceof Error) fetchMock.mockRejectedValueOnce(session);
     else fetchMock.mockResolvedValueOnce(session);
+    return last;
   }
 
   it("checks the session first, then returns a short 401 without token details", async () => {
@@ -959,6 +966,32 @@ describe("a refused token while the session is fine", () => {
     const { streamChatCompletion } = await import("./chatApi");
     const stream = streamChatCompletion("m1", [{ role: "user", content: "hi" }]);
     await expect(stream.next()).rejects.toThrow(`Chat API error: 401 - ${tokenRefusedMessage}`);
+  });
+
+  it.each([
+    ["no challenge", null],
+    ["another realm", 'Bearer realm="gpu-server"'],
+    ["llama-swap's Basic challenge", 'Basic realm="llama-swap"'],
+    ["llama-swap's challenge with more after it", 'Bearer realm="llama-swap", error="invalid_token"'],
+  ])("returns a 401 with %s as it is, with its body unread", async (_, challenge) => {
+    await enterNoneMode();
+    const answer = refusedTwice(noneSession(204), challenge);
+
+    const response = await apiFetch("/v1/chat/completions", { method: "POST", body: "{}" });
+    expect(fetchMock.mock.calls[4]?.[0]).toBe("/prefix/api/ui/session");
+    expect(response).toBe(answer);
+    expect(response.bodyUsed).toBe(false);
+    expect(response.status).toBe(401);
+    expect(await response.text()).toBe("refused tok-2");
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("shows a model server's own 401 in the Playground", async () => {
+    await enterNoneMode();
+    refusedTwice(noneSession(204), null);
+    const { streamChatCompletion } = await import("./chatApi");
+    const stream = streamChatCompletion("m1", [{ role: "user", content: "hi" }]);
+    await expect(stream.next()).rejects.toThrow("Chat API error: 401 - refused tok-2");
   });
 
   it("takes the reload path when the session check fails", async () => {

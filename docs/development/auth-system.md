@@ -292,10 +292,12 @@ reasons. This section is the map of the code.
      `Authorization` and no `X-API-Key`. A header with no readable key
      therefore does not stop a request from the UI page. After `Allow`,
      `uiAuth` sets `CredentialUI`.
-- The token step takes the token out of the table first, so every
-  request that presents an open token spends it. It allows the request
-  for a token that is not expired and that matches the method and
-  `URL.EscapedPath()` of the request. Otherwise it returns `Deny`.
+- The token step takes the token out of the table first. So a request
+  spends an open token that it sends as a Bearer value, or in the cookie
+  with no readable key. The UI sends a token only in these two ways. The
+  step allows the request for a token that is not expired and that matches
+  the method and `URL.EscapedPath()` of the request. Otherwise it returns
+  `Deny`.
 - Tokens are 32 random bytes from `crypto/rand`, base64url-encoded. The
   table keeps one entry per open token: the SHA-256 digest, the method,
   the path, the access grant and the expiry. At most 256 are open, for 120
