@@ -4,6 +4,115 @@ llama-swap sends every request on a guarded route through one chain of auth
 hooks. The `uiAuth` hook adds two credentials to that chain: a request from
 the UI page, and a one-use token for one model request.
 
+## What each user sees
+
+These diagrams show llama-swap with key hooks, `uiAuth` in `mode: none` and
+a login proxy in front of it. Green means that the request works. Red means
+that llama-swap or the proxy refuses it. Yellow means that the user must do
+something first.
+
+### The web UI under each configuration
+
+```mermaid
+flowchart LR
+    U(["A person opens the web UI"]) --> C{"What does the auth configuration hold?"}
+    C -->|nothing| N["The UI opens. Anyone can use it."]:::ok
+    C -->|only API keys| K["The UI asks for an API key"]:::act
+    K --> K2["The UI opens and remembers the sign-in"]:::ok
+    C -->|"API keys and uiAuth"| P["The login proxy shows its login page"]:::act
+    P --> P2["The UI opens and asks for no key"]:::ok
+    classDef ok fill:#d3f2d9,stroke:#2e7d32,color:#111
+    classDef act fill:#fff3c4,stroke:#b28704,color:#111
+```
+
+### A person uses the web UI
+
+```mermaid
+flowchart LR
+    A(["A person opens the web UI"]) --> L{"Logged in at the proxy?"}
+    L -->|no| LP["The proxy shows its login page"]:::act
+    LP -->|logs in| UI
+    L -->|yes| UI["The UI opens"]:::ok
+    UI --> V["Views models, logs and activity"] --> VR["Works with no key"]:::ok
+    UI --> LD["Loads or unloads a model"] --> LR2["Works with no key"]:::ok
+    UI --> CH["Chats in the Playground or asks Help"] --> CR["Works for the models in the models setting. The UI gets a one-use token for each request by itself."]:::ok
+    UI --> UP["Opens the web page of a model server"] --> US{"upstreamApps is true?"}
+    US -->|yes| UY["The page opens"]:::ok
+    US -->|no| UN["Refused with 403"]:::no
+    classDef ok fill:#d3f2d9,stroke:#2e7d32,color:#111
+    classDef no fill:#f9d6d5,stroke:#b3261e,color:#111
+    classDef act fill:#fff3c4,stroke:#b28704,color:#111
+```
+
+### The proxy login ends while the UI is open
+
+```mermaid
+flowchart LR
+    A(["The login ends. The UI is still open."]) --> B["The person clicks or sends a chat, or a background request fails"]
+    B --> R["The UI reloads the page by itself"]
+    R --> L["The proxy shows its login page"]:::act
+    L -->|logs in| U["The UI opens again"]:::ok
+    classDef ok fill:#d3f2d9,stroke:#2e7d32,color:#111
+    classDef act fill:#fff3c4,stroke:#b28704,color:#111
+```
+
+### An app uses the API
+
+```mermaid
+flowchart LR
+    A(["An app sends a chat request to llama-swap"]) --> K{"Which key does it send?"}
+    K -->|a good key| M{"Do the grants of the key allow the model?"}
+    M -->|yes| OK["The model answers"]:::ok
+    M -->|no| F["Refused with 403"]:::no
+    K -->|a wrong key| W["Refused with 401"]:::no
+    K -->|no key| H{"Is an anonymous hook below uiAuth?"}
+    H -->|no| N["Refused with 401"]:::no
+    H -->|"yes, and it allows the model"| AN["The model answers"]:::ok
+    H -->|"yes, but not for this model"| AF["Refused with 403"]:::no
+    classDef ok fill:#d3f2d9,stroke:#2e7d32,color:#111
+    classDef no fill:#f9d6d5,stroke:#b3261e,color:#111
+```
+
+The proxy must let API requests through without its login. If it does not,
+the app gets the login page of the proxy.
+
+### Someone tries to get in without a login
+
+```mermaid
+flowchart LR
+    A(["Someone with no login and no key"]) --> W{"How do they try?"}
+    W -->|through the proxy| P["The proxy shows its login page"]:::no
+    W -->|"from another website, in the browser of a logged-in person"| X["llama-swap refuses the request with 401"]:::no
+    W -->|with a used or old token| T["llama-swap refuses the request with 401"]:::no
+    W -->|"straight to the llama-swap port, past the proxy"| D{"What do they use?"}
+    D -->|a plain API call| D1["llama-swap refuses the request with 401"]:::no
+    D -->|"a browser, or faked browser headers"| D2["They get the full UI and the models in the models setting"]:::bad
+    classDef no fill:#f9d6d5,stroke:#b3261e,color:#111
+    classDef bad fill:#b3261e,stroke:#5f1410,color:#fff
+```
+
+In this diagram, light red means that the attempt fails. The dark red box
+is the one attempt that works. For this reason, only the login proxy can
+have access to the llama-swap port.
+
+### A model that runs on a peer
+
+```mermaid
+flowchart LR
+    A(["A person in the Playground, or an app with a good key"]) --> S["This llama-swap allows the request"]
+    S --> Q{"Does the peer need a key?"}
+    Q -->|no| O1["The model answers"]:::ok
+    Q -->|yes| C{"How is the peer configured here?"}
+    C -->|with an apiKey| O2["The model answers, for the person and the app"]:::ok
+    C -->|"with enablePassthroughAuth and no apiKey"| E{"Who asks?"}
+    E -->|"an app, with a key that the peer also accepts"| O3["The model answers"]:::ok
+    E -->|"an app, with a key that only this llama-swap accepts"| N3["The peer refuses with 401"]:::no
+    E -->|a person in the Playground| N1["The peer refuses with 401"]:::no
+    C -->|with neither| N2["The peer refuses with 401"]:::no
+    classDef ok fill:#d3f2d9,stroke:#2e7d32,color:#111
+    classDef no fill:#f9d6d5,stroke:#b3261e,color:#111
+```
+
 ## Request path
 
 Every request takes the same path. The path has three gates: the hook
