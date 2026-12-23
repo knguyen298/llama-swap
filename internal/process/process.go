@@ -68,8 +68,10 @@ type Process interface {
 	//	shutdown -> returns an error
 	EnsureReady(ctx context.Context, timeout time.Duration) error
 
-	// Stop blocks until the process has terminated. It returns nil when
-	// the process terminated as expected (exit 0)
+	// Stop blocks until the process has terminated and its stop command, if
+	// any, has returned. The process is killed after timeout, and a stop
+	// command still running by then is no longer waited for. It returns nil
+	// when the process terminated as expected (exit 0)
 	Stop(timeout time.Duration) error
 
 	// State returns the current state of the process
@@ -85,6 +87,10 @@ type Process interface {
 	// Calling it when the process is not ready will result in a
 	// 503 response with an error body identifying llama-swap as the source
 	ServeHTTP(http.ResponseWriter, *http.Request)
+
+	// Hold counts as a request in flight until the returned function is
+	// called, so an idle TTL does not stop a process doing background work.
+	Hold() (release func())
 
 	// Logger returns the monitor that captures this process's stdout/stderr.
 	Logger() *logmon.Monitor

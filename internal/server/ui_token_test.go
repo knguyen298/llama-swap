@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -19,24 +18,34 @@ import (
 const uiAuthTestConfig = `
 models:
   m1:
+    cmd: llama-server
     proxy: http://localhost:1
   "my model":
+    cmd: llama-server
     proxy: http://localhost:2
 peers:
   gpu:
     proxy: http://gpu.example
     models: [qwen]
 auth:
-  - use: uiAuth
-    settings:
-      mode: none
   - use: apiKeys
     settings:
       keys: [sk-good]
+  - use: uiAuth
+    settings:
+      mode: none
 `
 
-// uiAuthServer is a test server with a uiAuth hook and an apiKeys hook with
-// sk-good. local serves m1 and "my model", peer serves gpu/qwen.
+// withConfig returns uiAuthTestConfig with old replaced by new, and fails
+// the test when uiAuthTestConfig does not hold old.
+func withConfig(t *testing.T, old, new string) string {
+	t.Helper()
+	require.Contains(t, uiAuthTestConfig, old)
+	return strings.Replace(uiAuthTestConfig, old, new, 1)
+}
+
+// uiAuthServer is a test server with an apiKeys hook with sk-good and a
+// uiAuth hook. local serves m1 and "my model", peer serves gpu/qwen.
 func uiAuthServer(t *testing.T, yaml string) (s *Server, local, peer *stubRouter) {
 	t.Helper()
 	cfg, err := config.LoadConfigFromReader(strings.NewReader(yaml))
@@ -122,6 +131,9 @@ func TestServer_UIAuthKeyless(t *testing.T) {
 		{"key", uiReq{method: http.MethodGet, path: "/v1/models", headers: bearer("sk-good")}, http.StatusOK, nil},
 		{"wrong key", uiReq{method: http.MethodGet, path: "/v1/models", headers: bearer("sk-wrong")}, http.StatusUnauthorized, nil},
 		{"wrong key from the UI page", uiReq{method: http.MethodGet, path: "/api/version", headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Authorization": "Bearer sk-wrong"}}, http.StatusUnauthorized, nil},
+		{"wrong x-api-key from the UI page", uiReq{method: http.MethodGet, path: "/api/version", headers: map[string]string{"Sec-Fetch-Site": "same-origin", "X-API-Key": "sk-wrong"}}, http.StatusUnauthorized, nil},
+		{"key from the UI page", uiReq{method: http.MethodGet, path: "/v1/models", headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Authorization": "Bearer sk-good"}}, http.StatusOK, nil},
+		{"header with no key from the UI page", uiReq{method: http.MethodGet, path: "/api/version", headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Authorization": "Negotiate abc"}}, http.StatusOK, nil},
 		{"script route without a key", uiReq{method: http.MethodGet, path: "/running"}, http.StatusUnauthorized, nil},
 		{"script route with a key", uiReq{method: http.MethodGet, path: "/running", headers: bearer("sk-good")}, http.StatusOK, nil},
 	}
@@ -247,6 +259,10 @@ func TestServer_UITokenRoute(t *testing.T) {
 		{http.MethodGet, "/sdapi/v1/loras"},
 		{http.MethodGet, "/v1/models"},
 		{http.MethodGet, "/v1/realtime"},
+		{http.MethodPost, "/v1/videos"},
+		{http.MethodGet, "/v1/videos/job-1"},
+		{http.MethodGet, "/v1/videos/job-1/content"},
+		{http.MethodDelete, "/v1/videos/job-1"},
 		{http.MethodGet, "/upstream/m1/"},
 		{http.MethodGet, "/upstream/my%20model/"},
 	}
@@ -317,9 +333,10 @@ func TestServer_UITokenTableFull(t *testing.T) {
 
 func TestServer_UITokenLogged(t *testing.T) {
 	s, _, _ := uiAuthServer(t, uiAuthTestConfig)
+	s.logs.ProxyLogs.SetLogLevel(logmon.LevelDebug)
 	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
 	logs := string(s.logs.ProxyLogs.GetHistory())
-	assert.Regexp(t, `ui token ui-token-[0-9a-f]{16} made for POST /v1/chat/completions from 192\.0\.2\.1`, logs)
+	assert.Contains(t, logs, "[DEBUG] ui token made for POST /v1/chat/completions\n")
 	assert.NotContains(t, logs, token)
 }
 
@@ -448,7 +465,7 @@ func TestServer_UITokenRealtimeCookiePrefix(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code, "every token request checks the prefix")
 }
 
-func TestServer_UITokenInflightSubject(t *testing.T) {
+func TestServer_UITokenInflightLabel(t *testing.T) {
 	s, local, _ := uiAuthServer(t, uiAuthTestConfig)
 	var metadata map[string]string
 	local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
@@ -459,15 +476,13 @@ func TestServer_UITokenInflightSubject(t *testing.T) {
 	}
 
 	token := mintToken(t, s, http.MethodPost, "/v1/chat/completions")
-	name := regexp.MustCompile(`ui token (ui-token-[0-9a-f]{16}) made`).FindStringSubmatch(string(s.logs.ProxyLogs.GetHistory()))
-	require.Len(t, name, 2)
 	w := uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer(token)}.serve(s)
 	require.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, name[1], metadata["auth_subject"], "the in-flight entry shows the logged name")
+	assert.Equal(t, map[string]string{"client": "llama-swap UI"}, metadata)
 
 	w = uiReq{method: http.MethodPost, path: "/v1/chat/completions", body: chatBody, headers: bearer("sk-good")}.serve(s)
 	require.Equal(t, http.StatusOK, w.Code)
-	assert.NotContains(t, metadata, "auth_subject")
+	assert.NotContains(t, metadata, "client")
 }
 
 func TestServer_UIAuthTailcatWithoutAdmin(t *testing.T) {

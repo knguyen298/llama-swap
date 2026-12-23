@@ -26,7 +26,7 @@ export const RENEW_INTERVAL_MS = 60_000;
  */
 export const SESSION_REQUEST_TIMEOUT_MS = 10_000;
 let sessionRevision = 0;
-let recheck: Promise<void> | undefined;
+let recheck: Promise<Response | undefined> | undefined;
 
 // "none" when the server's uiAuth hook lets a login proxy do the sign-in.
 // Model requests then need a one-use token from tokenPath.
@@ -180,12 +180,29 @@ function canResend(body: RequestInit["body"]): boolean {
     body instanceof Blob || body instanceof URLSearchParams;
 }
 
-async function fetchWithToken(path: string, init?: RequestInit): Promise<Response> {
+// usedToken is false when the token route failed and response is its answer.
+async function fetchWithToken(path: string, init?: RequestInit): Promise<{ response: Response; usedToken: boolean }> {
   const minted = await mintUIToken(init?.method ?? "GET", path, init?.signal);
-  if (typeof minted !== "string") return minted;
+  if (typeof minted !== "string") return { response: minted, usedToken: false };
   const headers = new Headers(init?.headers);
   headers.set("Authorization", `Bearer ${minted}`);
-  return fetchUI(path, { ...init, headers });
+  return { response: await fetchUI(path, { ...init, headers }), usedToken: true };
+}
+
+// The WWW-Authenticate value of llama-swap's own 401 to a request with the
+// X-Llama-Swap-UI header; see runAuthChain in internal/server/auth.go. A
+// model server's or a peer's 401 passes through with the header it has.
+const ownChallenge = 'Bearer realm="llama-swap"';
+
+/**
+ * The text of the 401 that apiFetch returns when llama-swap refused a token
+ * and the session check passed. The server's own answer is left out.
+ */
+export const tokenRefusedMessage =
+  "llama-swap refused this request. A proxy can cause this if it retries requests or adds key headers.";
+
+function tokenRefused(): Response {
+  return new Response(tokenRefusedMessage, { status: 401, statusText: tokenRefusedMessage });
 }
 
 export function isAuthRejection(response: Response): boolean {
@@ -227,14 +244,15 @@ async function fetchAndCheck(path: string, init: RequestInit | undefined, checkE
   const revision = sessionRevision;
   const proxyChecks = checkEach || !noneModeSeen;
   let response: Response;
+  let usedToken = false;
   try {
     if (needsToken(path)) {
-      response = await fetchWithToken(path, init);
+      ({ response, usedToken } = await fetchWithToken(path, init));
       // A token can expire while the browser holds the request in its queue,
       // and a config reload drops every open token.
       if (response.status === 401 && canResend(init?.body) && get(proxyLoginState) === "") {
         await response.body?.cancel();
-        response = await fetchWithToken(path, init);
+        ({ response, usedToken } = await fetchWithToken(path, init));
       }
     } else {
       response = await fetchUI(path, init);
@@ -252,7 +270,15 @@ async function fetchAndCheck(path: string, init: RequestInit | undefined, checkE
   const proxyAnswered = loginProxyAnswered(response) && !isModelRoute(path);
   if (proxyChecks && typeof window !== "undefined" && revision === sessionRevision &&
     (isAuthRejection(response) || proxyAnswered) && get(proxyLoginState) === "") {
-    await recheckSession(init?.signal);
+    const session = await recheckSession(init?.signal);
+    // The login is fine and the 401 is llama-swap's own, so the token itself
+    // was refused. A proxy that sends a request twice spends the token on the
+    // first copy.
+    if (usedToken && response.status === 401 && response.headers.get("WWW-Authenticate") === ownChallenge &&
+      session?.ok && authMode === "none" && get(proxyLoginState) === "") {
+      await response.body?.cancel();
+      return tokenRefused();
+    }
   }
   return response;
 }
@@ -267,12 +293,13 @@ export async function checkProxyLogin(): Promise<void> {
   await recheckSession();
 }
 
-async function recheckSession(signal?: AbortSignal | null): Promise<void> {
+// Resolves to the session check's response, or undefined when it threw.
+async function recheckSession(signal?: AbortSignal | null): Promise<Response | undefined> {
   signal?.throwIfAborted();
 
   const probe = recheck ??= checkSession().then(
-    () => {},
-    () => {}, // Keep the original API response if the probe fails.
+    (response) => response,
+    () => undefined, // Keep the original API response if the probe fails.
   ).finally(() => {
     if (recheck === probe) recheck = undefined;
   });
@@ -286,8 +313,9 @@ async function recheckSession(signal?: AbortSignal | null): Promise<void> {
   });
 
   try {
-    await Promise.race([probe, canceled]);
+    const response = await Promise.race([probe, canceled]);
     signal.throwIfAborted();
+    return response;
   } finally {
     signal.removeEventListener("abort", abort);
   }

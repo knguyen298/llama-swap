@@ -295,24 +295,28 @@ apiKeys:
 #     users in. Requests from the UI's own page get the operator grant and
 #     the no-capture header flag, and its model requests use one-use
 #     tokens. API requests still need a key. At most one, not with allow,
-#     and not with tailcat.admin: true. An anonymous hook must come after
-#     it. See the API keys and auth guide for the proxy rules.
+#     and not with tailcat.admin: true. Every key hook must come before it,
+#     and an anonymous hook must come after it. See the API keys and auth
+#     guide for the proxy rules.
 #     - settings.mode: required, the only value is none
-#     - settings.upstreamApps: default false; true also opens the upstream
-#       app pages (/upstream/, /comfyui/, /audiocpp/) to the web UI
-#     - settings.models: default ["**"]; models the web UI may use
+#     - settings.upstreamApps: default false. With true, the web UI can
+#       also open the upstream app pages (/upstream/, /comfyui/, /audiocpp/)
+#     - settings.models: default ["**"], the models that the web UI can use
 # - kept commented because this example sets apiKeys above
 #
 # auth:
-#   - use: uiAuth
-#     settings:
-#       mode: none
 #   - use: authFile
 #     settings:
 #       path: /etc/llama-swap/auth.yaml
 #   - use: apiKeys
 #     settings:
 #       keys: ["${env.API_KEY_1}"]
+#   - use: uiAuth
+#     settings:
+#       mode: none
+#   - use: anonymous   # anyone who reaches llama-swap can use small-model
+#     settings:
+#       grants: [inference, {model: small-model}]
 
 # grants: add grants to requests auth already allowed, by what is true of them
 # - optional; every hook runs and each match adds its grants
@@ -615,6 +619,17 @@ models:
       # or count toward concurrency, TTL activity, or swap decisions
       # - optional, default: false
       ignoreWebsockets: true
+
+    # async: settings for APIs that work in the background after answering
+    # - optional, default: empty
+    # - applies to /v1/videos; a running job always blocks swapping the model out
+    async:
+      # wait: seconds to keep the model after a job completes, so that the
+      # result can be downloaded before a swap discards it
+      # - optional, default: 60
+      # - ends early once the result is downloaded or the job is cancelled
+      # - a value of 0 waits without a time limit
+      wait: 60
 
     # useModelName: override the model name that is sent to upstream server
     # - optional, default: ""

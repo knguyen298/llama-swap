@@ -128,8 +128,8 @@ func (s *AuthUIAuthSettings) Validate() error {
 		return fmt.Errorf("settings.models: list at least one pattern, or leave models out for every model")
 	}
 	for i, p := range s.Models {
-		if strings.TrimSpace(p) == "" {
-			return fmt.Errorf("settings.models[%d]: model pattern cannot be empty", i)
+		if _, err := grant.Parse("model", &p); err != nil {
+			return fmt.Errorf("settings.models[%d]: %w", i, err)
 		}
 	}
 	return nil
@@ -281,6 +281,15 @@ func validateAuthHooks(hooks []AuthHook, tailcat *TailcatConfig) error {
 	// exist to keep out.
 	if uiAuth >= 0 && hooks[len(hooks)-1].Use == AuthHookAllow {
 		return fmt.Errorf("auth[%d] (uiAuth): cannot be used with allow; allow lets every request in without a key", uiAuth)
+	}
+	// An ordered list reads from the most specific hook to the broadest, so
+	// every key hook judges its own keys before uiAuth runs.
+	if uiAuth >= 0 {
+		for i := uiAuth + 1; i < len(hooks); i++ {
+			if hooks[i].Use != AuthHookAnonymous {
+				return fmt.Errorf("auth[%d] (%s): must come before uiAuth; put every key hook above uiAuth", i, hooks[i].Use)
+			}
+		}
 	}
 	// Tailcat clients do not pass through the login proxy, so they must not
 	// get operator from browser headers they can fake.

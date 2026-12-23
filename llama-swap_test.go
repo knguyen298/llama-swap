@@ -156,6 +156,25 @@ func TestRunValidate_UIAuthAfterAnonymous(t *testing.T) {
 	assert.Contains(t, buf.String(), "config is valid")
 }
 
+func TestRunValidate_UIAuthBeforeKeyHook(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	write := func(auth string) {
+		require.NoError(t, os.WriteFile(configPath, []byte("auth:\n"+auth+"models:\n  model1:\n    cmd: server --port ${PORT}\n    proxy: http://localhost:8080\n"), 0644))
+	}
+	uiAuth := "  - use: uiAuth\n    settings: {mode: none}\n"
+	apiKeys := "  - use: apiKeys\n    settings: {keys: [k1]}\n"
+
+	write(uiAuth + apiKeys)
+	var buf strings.Builder
+	assert.Equal(t, 1, runValidate(configPath, "", &buf))
+	assert.Contains(t, buf.String(), "auth[1] (apiKeys): must come before uiAuth; put every key hook above uiAuth")
+
+	write(apiKeys + uiAuth + "  - use: anonymous\n")
+	buf.Reset()
+	assert.Equal(t, 0, runValidate(configPath, "", &buf))
+	assert.Contains(t, buf.String(), "config is valid")
+}
+
 func TestServeUnixHTTP_SocketLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses Unix filesystem socket semantics")

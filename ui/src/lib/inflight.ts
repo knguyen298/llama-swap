@@ -1,3 +1,5 @@
+import type { InflightJob, InflightRequestEntry } from "./types";
+
 export function requestHeader(
   headers: Record<string, string> | undefined,
   name: string
@@ -8,6 +10,16 @@ export function requestHeader(
     if (key.toLowerCase() === wanted) return value;
   }
   return "";
+}
+
+// The server sets this client entry only on a request that a uiAuth token
+// opened; see inflightUIClient in internal/server/inflight.go.
+const uiClient = "llama-swap UI";
+
+/** The User Agent column's text: the UI's label on a token request, else the header. */
+export function inflightUserAgent(request: Pick<InflightRequestEntry, "metadata" | "req_headers">): string {
+  if (request.metadata?.client === uiClient) return uiClient;
+  return requestHeader(request.req_headers, "User-Agent");
 }
 
 export function sessionID(
@@ -39,4 +51,19 @@ export function liveElapsedMs(
   nowMs: number
 ): number {
   return serverElapsedMs + Math.max(0, nowMs - (receivedAtMs ?? nowMs));
+}
+
+export function jobStatus(job: InflightJob): string {
+  if (job.state === "completed") return "waiting for download";
+  if (job.state === "running" && job.progress !== undefined) return `running ${job.progress}%`;
+  return job.state;
+}
+
+/**
+ * Cancelling a finished job deletes nothing itself, but lets a waiting swap
+ * stop the server that still has the result.
+ */
+export function cancelLabel(job: InflightJob | undefined): string {
+  if (!job) return "Cancel request";
+  return job.state === "completed" ? "Release model (video may be lost)" : "Cancel job";
 }
